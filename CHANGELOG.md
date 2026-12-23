@@ -108,6 +108,9 @@ follows [Semantic Versioning](https://semver.org/).
   the dense and the hypersparse sweeps now give the same bits.
   `hyper_density` is 0.3 (was 0.1) and `hyper_budget` 0.3 (was 0.5), now
   a share of m.
+- `BasisLu::update` takes its row eta from the last `btran` when that was
+  a BTRAN of the same slot on the current factors, as in a dual simplex
+  iteration, instead of eliminating the row again.
 - `BasisLu` FTRAN applies only the row etas its right-hand side reaches
   (found from the positions they read) when these are few, instead of
   the whole update file; the factor keeps room for the updates, so the

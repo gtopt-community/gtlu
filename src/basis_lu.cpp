@@ -661,6 +661,7 @@ void BasisLu::factor_begin()
   m_fwork_mk_ = 0;
   m_kn_ = 0;
   m_spike_valid_ = false;
+  m_row_slot_ = -1;
   m_n_updates_ = 0;
   m_update_ = m_opts_.update;
   m_def_slots_.clear();
@@ -1745,6 +1746,7 @@ void BasisLu::finish_factor()
   }
   basis_lu_ensure(m_lr_idx_, lnnz, m_opts_.storage_headroom);
   basis_lu_ensure(m_lr_val_, lnnz, m_opts_.storage_headroom);
+  // the columns of L need not come in the order of their pivots
   m_l_first_ = nl > 0 ? m : 0;
   m_l_last_ = 0;
   for (Index l = 0; l < nl; ++l) {
@@ -1793,16 +1795,16 @@ void BasisLu::finish_factor()
   m_eta_alpha_.clear();
   m_lu_nnz_ = static_cast<std::int64_t>(lnnz) + unnz + m;
   // work estimate, in units of about 7 instructions (fitted to the
-  // instruction counts of the refactors of 57 replayed simplex paths,
-  // spread 6.0-7.7 per unit): a fixed part, per row (slack and singleton
-  // detection, permutations), per entry of B, L and U (read, built,
-  // transposed), per kernel row, and the kernel elimination and
-  // Markowitz search counted where they run
-  m_stats_.factor_work = 2200 + (40 * static_cast<std::int64_t>(m))
-      + (6 * static_cast<std::int64_t>(m_b_start_[m]))
-      + (40 * static_cast<std::int64_t>(lnnz))
-      + (20 * static_cast<std::int64_t>(unnz))
-      + (140 * static_cast<std::int64_t>(m_stats_.kernel_dim)) + (2 * m_fwork_)
+  // instruction counts of the factors of 26 replayed simplex paths,
+  // within 0.89-1.06 of them): per row (slack and singleton detection,
+  // permutations), per entry of B, L and U (read, built, transposed),
+  // per kernel row, and the kernel elimination and Markowitz search
+  // counted where they run
+  m_stats_.factor_work = (15 * static_cast<std::int64_t>(m))
+      + (2 * static_cast<std::int64_t>(m_b_start_[m]))
+      + (95 * static_cast<std::int64_t>(lnnz))
+      + (10 * static_cast<std::int64_t>(unnz))
+      + (115 * static_cast<std::int64_t>(m_stats_.kernel_dim)) + (2 * m_fwork_)
       + m_fwork_mk_;
   m_stats_.solve_work_since_factor = 0;
   m_u_nnz_ = unnz;
@@ -1915,6 +1917,8 @@ std::size_t BasisLu::memory_bytes() const noexcept
   add(m_moved_to_);
   add(m_eta_reads_);
   add(m_eta_head_);
+  add(m_row_idx_);
+  add(m_row_val_);
   add(m_due_bits_);
   add(m_spike_.index);
   add(m_spike_.array);

@@ -14,6 +14,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1698,6 +1699,133 @@ TEST_CASE("BasisLu: no growth of memory in the steady state")  // NOLINT
       CHECK(lu.memory_bytes() == bytes);
     }
   }
+}
+
+TEST_CASE("BasisLu: the first update copies no pivot array")  // NOLINT
+{
+  // the factor keeps room for the positions the updates append: what an
+  // update adds is the size of its own spike and eta, not of the basis
+  const auto b0 = random_basis(20000, 0.9, 3, 57);
+  auto b = b0;
+  BasisLu lu(BasisLuOptions {.update_limit = 500});
+  REQUIRE(lu.factor(b.view()).has_value());
+  const auto bytes = lu.memory_bytes();
+  // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
+  std::mt19937 rng(7);
+  SparseVec x(b.m);
+  REQUIRE(simplex_step(lu, b, x, rng) == UpdateStatus::ok);
+  CHECK(lu.memory_bytes() < bytes + ux(b.m));
+}
+
+TEST_CASE("BasisLu: the row eta from the BTRAN of the leaving row")  // NOLINT
+{
+  // an update takes its row eta from a BTRAN of its slot when that ran on
+  // the current factors, else it eliminates the row: the same factors
+  // up to rounding.  The columns are in units of 1e-3 to 1e3, so a drop
+  // in the BTRAN would show in an eta of a large pivot
+  for (const double y : {1.0, -4.0, 1e-9}) {
+    CAPTURE(y);
+    auto b = random_basis(800, 0.6, 4, 71);
+    for (Index j = 0; j < b.m; ++j) {
+      for (double& a : b.cols[ux(j)].vals) {
+        a *= std::array {1e3, 1e-3, 1.0}[ux(j % 3)];
+      }
+    }
+    b.build();
+    BasisLu with(BasisLuOptions {.update_limit = 400});
+    BasisLu without(BasisLuOptions {.update_limit = 400});
+    REQUIRE(with.factor(b.view()).has_value());
+    REQUIRE(without.factor(b.view()).has_value());
+    // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
+    std::mt19937 rng(3);
+    std::uniform_int_distribution<Index> any(0, b.m - 1);
+    SparseVec x(b.m);
+    SparseVec z(b.m);
+    SparseVec row(b.m);
+    Index applied = 0;
+    for (Index step = 0; step < 200; ++step) {
+      auto a = random_col(b.m, 3, any(rng), 2.0, rng);
+      x.clear();
+      z.clear();
+      for (std::size_t t = 0; t < a.rows.size(); ++t) {
+        x.push(a.rows[t], a.vals[t]);
+        z.push(a.rows[t], a.vals[t]);
+      }
+      with.ftran(x, /*save_spike=*/true);
+      without.ftran(z, /*save_spike=*/true);
+      Index p = x.index[0];
+      for (Index t = 0; t < x.count; ++t) {
+        p = std::abs(x.array[x.index[t]]) > std::abs(x.array[p]) ? x.index[t]
+                                                                 : p;
+      }
+      // every fourth step a BTRAN of another slot comes last, and every
+      // fifth none: a row kept from before must not be taken
+      if (step % 5 != 0) {
+        row.clear();
+        row.push(p, y);
+        with.btran(row);
+        if (step % 4 == 0) {
+          row.clear();
+          row.push((p + 1) % b.m, y);
+          with.btran(row);
+        }
+      }
+      REQUIRE(with.update(x, p) == UpdateStatus::ok);
+      REQUIRE(without.update(z, p) == UpdateStatus::ok);
+      ++applied;
+      b.cols[ux(p)] = std::move(a);
+    }
+    b.build();
+    CHECK(applied == 200);
+    CHECK(with.stats().max_update_error <= 1e-10);
+    // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
+    std::mt19937 r1(5);
+    // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
+    std::mt19937 r2(5);
+    const double e1 = check_solves(with, b, 20, r1);
+    const double e2 = check_solves(without, b, 20, r2);
+    CHECK(e1 <= std::max(100.0 * e2, 1e3 * k_eps));
+  }
+}
+
+TEST_CASE("BasisLu: a sparse FTRAN late in an update run")  // NOLINT
+{
+  // only the row etas a right-hand side reaches cost work, not the whole
+  // update file
+  auto b = random_basis(3000, 0.7, 4, 61);
+  BasisLu lu(BasisLuOptions {
+      .update_limit = 1000,
+      .update_fill_limit = 100.0,
+      .solve_mode = SolveMode::hypersparse,
+  });
+  REQUIRE(lu.factor(b.view()).has_value());
+  // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
+  std::mt19937 rng(11);
+  SparseVec x(b.m);
+  Index applied = 0;
+  for (Index k = 0; k < 600; ++k) {
+    applied += simplex_step(lu, b, x, rng) == UpdateStatus::ok ? 1 : 0;
+  }
+  REQUIRE(applied > 500);
+  const std::int64_t file = lu.update_nnz() + applied;
+  Index reached = 0;
+  Index cheap = 0;
+  SparseVec v(b.m);
+  for (Index i = 0; i < b.m; i += 7) {
+    v.clear();
+    v.push(i, 1.0);
+    // in this mode only the R stage counts sweep work
+    const auto w0 = lu.stats().sweep_work;
+    lu.ftran(v);
+    const auto w = lu.stats().sweep_work - w0;
+    reached += w > 0 ? 1 : 0;
+    cheap += w > 0 && w < file / 4 ? 1 : 0;
+  }
+  CHECK(reached > 20);
+  CHECK(2 * cheap > reached);
+  // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
+  std::mt19937 r2(5);
+  CHECK(check_solves(lu, b, 10, r2) <= 1e-9);
 }
 
 TEST_CASE("BasisLu: storage headroom")  // NOLINT

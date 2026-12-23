@@ -329,7 +329,7 @@ struct BasisLuStats
   /// multiply-adds, result entries); the sum of the solves and updates
   /// (spike, eta entries, U edits, compaction) since the last factor.
   /// Calibrated on the instruction counts of replayed simplex paths: per
-  /// unit 6.0-7.7 for factors, 5.8-9.7 for solves.
+  /// unit 6.6-7.9 for factors, 5.8-9.7 for solves.
   std::int64_t factor_work {0};
   std::int64_t last_solve_work {0};
   std::int64_t solve_work_since_factor {0};
@@ -624,6 +624,7 @@ private:
   [[nodiscard]] std::int64_t solve_work_total() const noexcept;
 
   // ---- update ----
+  void eliminate_row(Index o);
   [[nodiscard]] UpdateStatus update_ft(Index slot, double alpha, double scale);
   [[nodiscard]] UpdateStatus update_pf(const SparseVec& x, Index slot);
   [[nodiscard]] UpdateStatus update_done();
@@ -726,6 +727,13 @@ private:
   IndexVector<Index> m_eta_head_ {};
   Index m_n_read_ {0};  ///< positions read by a row eta
   IndexVector<std::uint64_t> m_due_bits_ {};
+  /// the U stage of the last BTRAN when its right-hand side was one slot
+  /// (else m_row_slot_ is -1), until the factors change: by position, in
+  /// order
+  IndexVector<Index> m_row_idx_ {};
+  IndexVector<double> m_row_val_ {};
+  Index m_row_slot_ {-1};
+  Index m_row_count_ {0};
   IndexVector<Index> m_eta_tmp_idx_ {};  ///< the eta being built
   IndexVector<double> m_eta_tmp_val_ {};
 

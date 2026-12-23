@@ -984,7 +984,11 @@ void BasisLu::btran_u() noexcept
   const UNode* node = m_urow_.data();
   const Index* idx = m_ur_idx_.data();
   const double* val = m_ur_val_.data();
-  const double k = m_cancel_;
+  // y of U^T y = e_o is the row eta of an update at o (update_ft): kept
+  const bool keep = m_row_slot_ >= 0;
+  const double k = keep ? 0.0 : m_cancel_;
+  Index* ri = m_row_idx_.data();
+  double* rv = m_row_val_.data();
   std::int64_t flops = 0;
   Index c = 0;
   const Index visited =
@@ -999,13 +1003,18 @@ void BasisLu::btran_u() noexcept
                  x[p] = 0.0;
                  return;
                }
-               ++c;
                const double w = z / e.diag;
+               if (keep) {
+                 ri[c] = p;
+                 rv[c] = w;
+               }
+               ++c;
                x[p] = w;
                flops += e.len;
                basis_lu_axpy<Queue>(
                    x, b0, b1, idx + e.start, val + e.start, e.len, w, k);
              });
+  m_row_count_ = keep ? c : 0;
   m_stats_.hyper_reach += visited;
   m_stats_.hyper_reach_u += visited;
   m_stats_.hyper_nonzero += c;
@@ -1146,8 +1155,18 @@ void BasisLu::btran_m(SparseVec& v, SolveHint hint)
   if (!ft) {
     btran_pf(v);
   }
+  // a unit right-hand side, as for the leaving row: the row eta of an
+  // update at its slot is -d_o times the result of the U stage.  That
+  // stage then drops nothing but zeros, as the elimination of the row:
+  // drops in the etas add up over the updates
+  m_row_slot_ = ft && v.count == 1 ? v.index[0] : -1;
+  const double drop = m_drop_;
+  if (m_row_slot_ >= 0) {
+    m_drop_ = 0.0;
+  }
   load(v, m_spos_);
   btran_u();
+  m_drop_ = drop;
   if (ft) {
     btran_r();
   }
@@ -1245,6 +1264,7 @@ UpdateStatus BasisLu::update_done()
   ++m_n_updates_;
   ++m_stats_.updates;
   m_spike_valid_ = false;
+  m_row_slot_ = -1;
   const auto file = static_cast<double>(m_eta_idx_.size());
   if (m_n_updates_ >= m_opts_.update_limit
       || file > m_opts_.update_fill_limit * static_cast<double>(m_lu_nnz_))
@@ -1361,6 +1381,8 @@ void BasisLu::size_positions(Index n)
   m_moved_bits1_.resize(n1, Word {0});
   m_moved_to_.resize(n);
   m_eta_head_.resize(n);
+  m_row_idx_.resize(n);
+  m_row_val_.resize(n);
   m_heap_.resize(n);
   m_wk_.resize(n, 0.0);
   if (m_visit_.size() < n) {
@@ -1393,23 +1415,10 @@ try {
   throw;
 }
 
-UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
+void BasisLu::eliminate_row(Index o)
 {
-  if (!m_spike_valid_) {
-    return UpdateStatus::invalid;
-  }
-  const Index o = m_spos_[slot];  // the pivot's position, and its new one
-  const Index at_end = m_order_.size();
-  size_positions(at_end + 1);
-  if (m_due_bits_.size() < words_for(m_n_updates_ + 1)) {
-    m_due_bits_.resize(words_for(2 * (m_n_updates_ + 1)), Word {0});
-  }
-  const double d_old = m_urow_[o].diag;
-  // 1. the row eta: eliminate row o right of its pivot, in pivot order
-  //    (a heap of positions), read-only on the factors
+  // in pivot order (a heap of positions)
   const std::uint32_t st = next_stamp();
-  m_eta_tmp_idx_.clear();
-  m_eta_tmp_val_.clear();
   Index hn = 0;
   const auto heap_push = [&](Index j)
   {
@@ -1417,17 +1426,12 @@ UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
     m_heap_[hn++] = j;
     std::push_heap(m_heap_.begin(), m_heap_.begin() + hn, std::greater<> {});
   };
-  double row_max = std::abs(d_old);
-  {
-    const UNode& e = m_urow_[o];
-    for (Index t = 0; t < e.len; ++t) {
-      const Index j = m_ur_idx_[e.start + t];
-      const double a = m_ur_val_[e.start + t];
-      row_max = std::max(row_max, std::abs(a));
-      m_wk_[j] = a;
-      m_visit_[j] = st;
-      heap_push(j);
-    }
+  const UNode& row = m_urow_[o];
+  for (Index t = 0; t < row.len; ++t) {
+    const Index j = m_ur_idx_[row.start + t];
+    m_wk_[j] = m_ur_val_[row.start + t];
+    m_visit_[j] = st;
+    heap_push(j);
   }
   while (hn > 0) {
     std::pop_heap(m_heap_.begin(), m_heap_.begin() + hn, std::greater<> {});
@@ -1451,6 +1455,42 @@ UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
       }
       m_wk_[j] -= f * m_ur_val_[e.start + t];
     }
+  }
+}
+
+UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
+{
+  if (!m_spike_valid_) {
+    return UpdateStatus::invalid;
+  }
+  const Index o = m_spos_[slot];  // the pivot's position, and its new one
+  const Index at_end = m_order_.size();
+  size_positions(at_end + 1);
+  if (m_due_bits_.size() < words_for(m_n_updates_ + 1)) {
+    m_due_bits_.resize(words_for(2 * (m_n_updates_ + 1)), Word {0});
+  }
+  const double d_old = m_urow_[o].diag;
+  // 1. the row eta: row o eliminated right of its pivot, read-only on
+  //    the factors.  A BTRAN of the leaving row on these factors has
+  //    done it already
+  m_eta_tmp_idx_.clear();
+  m_eta_tmp_val_.clear();
+  double row_max = std::abs(d_old);
+  {
+    const UNode& e = m_urow_[o];
+    for (Index t = 0; t < e.len; ++t) {
+      row_max = std::max(row_max, std::abs(m_ur_val_[e.start + t]));
+    }
+  }
+  if (m_row_slot_ == slot && m_row_count_ > 0 && m_row_idx_[0] == o) {
+    const double scale_row = -1.0 / m_row_val_[0];
+    m_uwork_ += m_row_count_;
+    for (Index t = 1; t < m_row_count_; ++t) {
+      m_eta_tmp_idx_.push_back(m_row_idx_[t]);
+      m_eta_tmp_val_.push_back(scale_row * m_row_val_[t]);
+    }
+  } else {
+    eliminate_row(o);
   }
   // 2. the new diagonal and its check against the FTRAN pivot (the
   //    spike of the entering column is scale times the saved one)
