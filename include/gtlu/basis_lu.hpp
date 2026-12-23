@@ -178,9 +178,10 @@ enum class SolveMode : std::uint8_t
 struct BasisLuOptions
 {
   /// Kernel threshold u in (0, 1]: a pivot a_ij is acceptable when
-  /// |a_ij| >= u · max_k |a_kj| over its active column (also the row
-  /// singletons of the triangular phase).  0.1 bounds the multipliers by
-  /// 10, the usual simplex choice.
+  /// |a_ij| >= u · max_k |a_kj| over its active column.  0.1 bounds the
+  /// multipliers by 10, the usual simplex choice.  A pivot alone in its
+  /// row changes no other column, so its multipliers add nothing to the
+  /// backward error of the factor: 0.01 u is enough there.
   double pivot_threshold {0.1};
   /// Relative floor of an acceptable pivot: |a_ij| > pivot_tolerance ·
   /// min(max |B(i, :)|, max |B(:, j)|), so that the decision does not
@@ -412,8 +413,9 @@ public:
   [[nodiscard]] Expected<> factor(const CscView& a,
                                   std::span<const Index> basic);
   /// Refactors with the current pivot sequence (the update moves
-  /// included); a pivot that fails the threshold test makes it a
-  /// `factor` (counted in `BasisLuStats::refactor_fallbacks`).
+  /// included); a pivot that fails the threshold test, or an order that
+  /// costs over four times the last `factor`, makes it a `factor` (counted in
+  /// `BasisLuStats::refactor_fallbacks`).
   [[nodiscard]] Expected<> refactor(const CscView& b);
   [[nodiscard]] Expected<> refactor(const CscView& a,
                                     std::span<const Index> basic);
@@ -492,42 +494,69 @@ public:
 
 private:
   // ---- factor ----
-  /// An error (malformed `a`, or a value that is not finite) leaves the
-  /// object without a factor.
+  /// Reads B by column and by row, the logicals pivoted at once
+  /// (`split`).  An error (malformed `a`, or a value that is not finite)
+  /// leaves the object without a factor.
   [[nodiscard]] Expected<> gather(const CscView& a,
                                   std::span<const Index> basic,
+                                  bool square,
+                                  bool split);
+  [[nodiscard]] Error basis_fault(const CscView& a,
+                                  std::span<const Index> basic,
                                   bool square);
-  [[nodiscard]] Expected<> factor_gathered();
-  [[nodiscard]] bool refactor_gathered();
+  [[nodiscard]] Expected<> factor_new(const CscView& a,
+                                      std::span<const Index> basic,
+                                      bool square);
+  [[nodiscard]] Expected<> refactor_in_order(const CscView& a,
+                                             std::span<const Index> basic,
+                                             bool square);
   void factor_begin();
-  [[nodiscard]] bool guided_refactor();
-  void triangular_phase();
-  [[nodiscard]] bool kernel_phase();
-  [[nodiscard]] bool forced_elimination();
-  void kernel_load(bool all);
-  [[nodiscard]] bool kernel_eliminate(Index pr, Index pc);
-  [[nodiscard]] Index kernel_find(Index col, Index row) const noexcept;
-  void kernel_col_room(Index c, Index extra);
-  void kernel_row_room(Index r, Index extra);
-  void kernel_compact_cols();
-  void kernel_compact_rows();
-  [[nodiscard]] double kernel_col_max(Index c);
-  /// Pivot test of an entry `v` of B that no elimination touched.
-  [[nodiscard]] bool data_pivot_ok(Index row,
-                                   Index slot,
-                                   double v) const noexcept;
-  /// Pivot test of a kernel entry of magnitude `a` (> 0): above the
-  /// floor of its row or of its column, i.e. above the smaller one.
-  [[nodiscard]] bool above_floor(double a, Index row, Index slot) const noexcept
+  void column_singletons();
+  void active_lines();
+  void row_singletons();
+  /// A row or column of the kernel: where its entries are, its place in
+  /// the count buckets and its pivot floor.
+  struct KernelLine
   {
-    return a > m_c_floor_[slot] || a > m_r_floor_[row];
+    Index start {0};
+    Index len {0};
+    Index cap {0};  ///< room from `start` on; 0 once pivoted
+    Index id {0};  ///< the row or slot of B
+    Index bucket {-1};  ///< count it is filed under, −1 none
+    Index prev {-1};
+    Index next {-1};
+    Index u_len {0};  ///< columns: entries in the kernel rows of U
+    /// `pivot_tolerance` times the largest entry of the row / column in
+    /// B, raised to c · eps times the largest product the elimination
+    /// subtracted in it
+    double floor {0.0};
+    double max {-1.0};  ///< columns: largest magnitude, −1 stale
+  };
+  [[nodiscard]] bool kernel_phase();
+  [[nodiscard]] bool kernel_in_order(bool strict);
+  Index kernel_load();
+  void kernel_close() noexcept;
+  void kernel_eliminate(Index pr, Index pc, bool buckets);
+  [[nodiscard]] double kernel_fill(Index c, double uval, Index nl);
+  [[nodiscard]] Index kernel_find(const KernelLine& col,
+                                  Index row) const noexcept;
+  [[nodiscard]] double kernel_col_max(KernelLine& col) const noexcept;
+  void kernel_append(Index c, Index k, double v);
+  void kernel_room(bool is_col, Index k);
+  void kernel_compact(bool is_col);
+  /// Pivot test of an entry of magnitude `a` (> 0): above the floor of
+  /// its row or of its column, i.e. above the smaller one.
+  [[nodiscard]] static bool above_floor(double a,
+                                        double row_floor,
+                                        double col_floor) noexcept
+  {
+    return a > col_floor || a > row_floor;
   }
-  void bucket_insert(bool is_col, Index k, Index cnt) noexcept;
+  void bucket_insert(bool is_col, Index k) noexcept;
   void bucket_remove(bool is_col, Index k) noexcept;
   [[nodiscard]] bool markowitz_pick(Index& pr, Index& pc);
   void record_pivot(Index row, Index slot, double d);
-  void record_l(Index row, double l);
-  void record_u(Index slot, double u);
+  void close_l(Index row);
   void finish_factor();
   /// Back to the state of a new object (options and statistics stay):
   /// after an exception, some workspaces are of the old size and some of
@@ -635,7 +664,7 @@ private:
   BasisLuOptions m_opts_ {};
   BasisLuStats m_stats_ {};
 
-  // gathered B (CSC, slot columns)
+  // gathered B by column (m_b_start_[m]: its entries)
   IndexVector<Index> m_b_start_ {}, m_b_idx_ {};
   IndexVector<double> m_b_val_ {};
 
@@ -699,30 +728,28 @@ private:
   // saved spike of ftran(v, true)
   SparseVec m_spike_ {};
 
-  // factor workspaces (kernel)
+  // factor workspaces
   IndexVector<std::uint8_t> m_row_done_ {}, m_col_done_ {};
-  /// kernel rows out of their count bucket: no entry passed the
-  /// threshold test; back in when their count changes
-  IndexVector<std::uint8_t> m_parked_ {};
-  IndexVector<Index> m_parked_list_ {};
-  IndexVector<Index> m_rcount_ {}, m_ccount_ {};
-  IndexVector<Index> m_br_start_ {}, m_br_idx_ {};  ///< B by row (slots)
-  bool m_br_ready_ {false};  ///< B by row built (else row counts)
-  IndexVector<double> m_br_val_ {};
+  /// the slots of no logical, then those the column singletons left
+  IndexVector<Index> m_slots_ {};
+  IndexVector<Index> m_rows_ {};  ///< the rows the column singletons left
+  IndexVector<Index> m_rcount_ {}, m_ccount_ {};  ///< active entries
   IndexVector<Index> m_queue_ {};
-  IndexVector<Index> m_kc_start_ {}, m_kc_len_ {}, m_kc_cap_ {};
-  IndexVector<Index> m_kc_idx_ {};
+  IndexVector<double> m_kc_max_ {};  ///< largest active entry of a slot
+  IndexVector<double> m_r_floor_ {}, m_c_floor_ {};  ///< see KernelLine
+  // the kernel, in its own numbering
+  IndexVector<KernelLine> m_kcol_ {}, m_krow_ {};
+  IndexVector<Index> m_kc_idx_ {}, m_kr_idx_ {};
   IndexVector<double> m_kc_val_ {};
-  IndexVector<Index> m_kr_start_ {}, m_kr_len_ {}, m_kr_cap_ {};
-  IndexVector<Index> m_kr_idx_ {};
-  IndexVector<double> m_kc_max_ {};  ///< cached column max, −1 stale
-  /// pivot floors of the kernel's rows / columns: `pivot_tolerance` times
-  /// the largest entry of the row / column in B, raised to c · eps times
-  /// the largest product the elimination subtracted in it
-  IndexVector<double> m_r_floor_ {}, m_c_floor_ {};
-  IndexVector<Index> m_bk_head_c_ {}, m_bk_head_r_ {};
-  IndexVector<Index> m_bk_next_ {}, m_bk_prev_ {};  ///< cols [0,m), rows [m,2m)
-  IndexVector<Index> m_mark_ {};
+  IndexVector<Index> m_bk_head_c_ {}, m_bk_head_r_ {};  ///< by count
+  /// kernel lines out of their count bucket: no entry was an acceptable
+  /// pivot; back in when they change (column c, row r as −r − 1)
+  IndexVector<Index> m_parked_list_ {};
+  IndexVector<double> m_kw_ {};  ///< the L column of a step, scattered
+  IndexVector<Index> m_kseen_ {};  ///< fill search: last stamp by row
+  IndexVector<Index> m_kcopy_idx_ {};
+  IndexVector<double> m_kcopy_val_ {};
+  IndexVector<Index> m_mark_ {};  ///< row or slot -> kernel line
   IndexVector<double> m_wk_ {};
   IndexVector<Index> m_tmp_idx_ {};
   IndexVector<double> m_tmp_val_ {};
@@ -756,6 +783,7 @@ private:
   /// set by the factor
   double m_cancel_ {0.0};
   std::int64_t m_fwork_ {0};  ///< kernel elimination work of the factor
+  std::int64_t m_fwork_ref_ {0};  ///< m_fwork_ of the last fresh factor
   std::int64_t m_fwork_mk_ {0};  ///< its Markowitz search work
   /// work of the update in progress: the row eta's elimination, the
   /// U line edits and any compaction (update_ft, u_*_room)
@@ -775,6 +803,12 @@ private:
   Index m_kc_end_ {0};
   Index m_kr_end_ {0};
   Index m_np_ {0};  ///< pivots recorded
+  Index m_n_slots_ {0};  ///< length of m_slots_
+  Index m_n_rows_ {0};  ///< length of m_rows_
+  Index m_queue_n_ {0};  ///< singletons found by the pass before
+  Index m_kn_ {0};  ///< dimension of the kernel
+  Index m_bk_top_ {0};  ///< no line has a larger count
+  Index m_kstamp_ {0};
   std::uint32_t m_stamp_ {0};
   /// the update method of the current factors (`set_options` may ask
   /// for another one while its updates are live)
