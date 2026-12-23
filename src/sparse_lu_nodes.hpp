@@ -42,6 +42,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -111,11 +112,50 @@ struct NodePlan
   std::uint32_t work {0};  ///< doubles of one work buffer
 };
 
+/// The rows of L or U that hold entries of the column(s) of one node: one
+/// source node of one row (`row` < 0: -1 - row) or of two rows.
+struct TransposeItem
+{
+  /// values of the first and the second column in `NodeFactors::l` / `u`
+  /// (the stored zeros at their end: not in the pattern)
+  std::array<std::uint32_t, 2> at {};
+  Index row {0};
+};
+
+struct TransposeTarget
+{
+  Index row {0};
+  std::uint32_t diag {0};  ///< d (U) or l10 (L) of the node
+};
+
+struct TransposeRun
+{
+  Index count {0};
+  std::uint16_t len {0};
+  std::uint8_t size {1};
+  std::uint8_t mix {0};  ///< sources of one row, of two, or both
+};
+
+struct TransposeSweep
+{
+  IndexVector<TransposeTarget> targets {};
+  IndexVector<TransposeItem> items {};
+  IndexVector<TransposeRun> runs {};
+};
+
+/// The schedule of the transposed solves of a `NodePlan`: L and U by
+/// columns, on the values the factor stores by rows.
+struct TransposePlan
+{
+  TransposeSweep upper {}, lower {};
+};
+
 /// The values of one factor in the layout of a plan, 16-byte aligned:
 /// - one row:  L: l_1..l_c;  U: d, max|u|, u_1..u_m;
 /// - two rows: L: (l, l')_1..(l, l')_c, l10;  U: d0, d1, u01, 0,
 ///   max|u0|, max|u1|, (u, u')_1..(u, u')_m;
-/// padded to an even count.  max|u0| includes u01.
+/// padded to an even count.  max|u0| includes u01.  Two zeros end `l` and
+/// `u` (`TransposeItem`).
 struct NodeFactors
 {
   IndexVector<double> l {}, u {}, w {};
@@ -171,6 +211,20 @@ void node_backward_block(const NodePlan& p,
                          const NodeFactors& f,
                          double* w,
                          Index width) noexcept;
+
+/// The schedule of the transposed solves; false: not representable.
+/// Throws std::bad_alloc.
+[[nodiscard]] bool build_transpose_plan(const NodePlan& p, TransposePlan& t);
+/// `node_solve_transpose`, the same bits (up to the sign of a zero), on
+/// its schedule; and on `width` (2, 4, 8, 16 or 32) right-hand sides.
+void node_solve_transpose(const TransposePlan& t,
+                          const NodeFactors& f,
+                          double* b) noexcept;
+void node_solve_transpose_block(const TransposePlan& t,
+                                const NodeFactors& f,
+                                double* w,
+                                Index width) noexcept;
+[[nodiscard]] std::size_t transpose_plan_bytes(const TransposePlan& t) noexcept;
 
 /// The factors by rows, in the layout of `s`.
 void copy_node_rows(const NodePlan& p,

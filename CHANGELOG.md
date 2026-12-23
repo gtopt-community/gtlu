@@ -112,6 +112,12 @@ follows [Semantic Versioning](https://semver.org/).
   The symbolic object grows by the schedule.
 - The column order of `Options::threshold_fallback` is computed by the
   first factor that falls back, not by `analyze`.
+- Transposed solves, one or many right-hand sides, collect the terms of
+  each unknown on a schedule of their own where the factor has the node
+  schedule.  It is built once per `Symbolic`, by the solve that brings
+  the transposed columns asked for to 16; the solves before it, and all
+  of them when there is no memory for it, sweep by rows.  Results are
+  the same bits either way (up to the sign of a zero).
 - Refined solves compute the residual by rows, and the scans for NaN /
   Inf of a right-hand side and a solution are vectorised.
 - `MultiSolver` keeps its index maps over a refactor in the static order,

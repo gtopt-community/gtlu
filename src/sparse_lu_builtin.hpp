@@ -30,6 +30,9 @@ namespace gtlu::detail
 
 struct BlockSymbolic;  // sparse_lu_block.hpp
 
+/// Transposed columns on one symbolic object before their schedule pays.
+inline constexpr Index k_transpose_columns = 16;
+
 struct BuiltinSymbolic : BuiltinRows
 {
   Index n {0};
@@ -70,12 +73,25 @@ struct BuiltinSymbolic : BuiltinRows
   /// its row of U: `u_col` is not sorted there.
   NodePlan nodes {};
   bool has_nodes {false};
+  /// The schedule of the transposed solves on `nodes`, built when
+  /// `k_transpose_columns` of them have been asked for (`transpose_plan`):
+  /// it costs what it saves in some twenty.
+  mutable TransposePlan transposed {};
+  mutable std::mutex transposed_mutex {};
+  mutable std::atomic<bool> transposed_ready {false};
+  mutable std::atomic<Index> transposed_wait {k_transpose_columns};
 };
 
 /// Makes `s.order` available; any number of threads may call it.  A
 /// failure leaves it as it was: the next call tries again.
 [[nodiscard]] Status threshold_order(const BuiltinSymbolic& s,
                                      Index& index) noexcept;
+
+/// The schedule of the transposed solves for a caller about to solve
+/// `columns` of them; nullptr: none (yet), and the row sweeps give the
+/// same bits.  Any number of threads may call it.
+[[nodiscard]] const TransposePlan* transpose_plan(const BuiltinSymbolic& s,
+                                                  Index columns) noexcept;
 
 /// The builtin symbolic object of `sym`, nullptr for another backend.
 [[nodiscard]] inline const BuiltinSymbolic* builtin_symbolic(

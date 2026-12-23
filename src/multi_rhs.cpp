@@ -480,11 +480,21 @@ void backward_all(const FactorView& f, double* w) noexcept
   }
 }
 
+/// `by_columns`: the schedule of transposed sweeps, or nullptr.
 template<int KB>
-void sweeps(const FactorView& f, double* w, bool transpose) noexcept
+void sweeps(const FactorView& f,
+            double* w,
+            bool transpose,
+            const TransposePlan* by_columns) noexcept
 {
   const Index n = f.n;
-  if (KB == 1 && transpose && f.nodes != nullptr) {
+  if (by_columns != nullptr) {
+    if constexpr (KB == 1) {
+      node_solve_transpose(*by_columns, *f.node_values, w);
+    } else {
+      node_solve_transpose_block(*by_columns, *f.node_values, w, KB);
+    }
+  } else if (KB == 1 && transpose && f.nodes != nullptr) {
     node_solve_transpose(*f.nodes, *f.node_values, w);
   } else if (transpose) {
     forward_ut<KB>(f, w, nullptr, n);
@@ -507,7 +517,8 @@ void dense_impl(const FactorView& f,
                 double* b,
                 Index kb,
                 Index ld,
-                bool transpose) noexcept
+                bool transpose,
+                const TransposePlan* by_columns) noexcept
 {
   const Index n = f.n;
   // A: y_k = rs_k b_{prow_k}; A^T: z_k = cs_k b_{q_k}
@@ -516,7 +527,8 @@ void dense_impl(const FactorView& f,
   const Index* out_map = transpose ? f.prow : f.q;
   const double* out_scale = transpose ? f.rs : f.cs;
   if (KB == 1 && in_map == nullptr && in_scale == nullptr) {
-    sweeps<1>(f, b, transpose);  // one column, no P / R / C: in place
+    sweeps<1>(
+        f, b, transpose, by_columns);  // one column, no P / R / C: in place
     return;
   }
   double* w = lane.w.data();
@@ -525,7 +537,7 @@ void dense_impl(const FactorView& f,
   } else {
     gather<KB, false>(in_map, in_scale, b, ld, kb, w, n);
   }
-  sweeps<KB>(f, w, transpose);
+  sweeps<KB>(f, w, transpose, by_columns);
   if (kb == KB) {
     scatter<KB, true>(out_map, out_scale, w, b, ld, kb, n);
   } else {
@@ -695,27 +707,32 @@ void dense_block(const MrhsPlan& plan,
                  bool transpose) noexcept
 {
   const Index width = block_width_for(kb);
-  if (transpose ? width > 1 : !by_nodes(plan.f, width)) {
+  // 32 short columns that stay in the private cache: the row sweeps
+  const bool by_columns = transpose && plan.f.nodes != nullptr
+      && (width < 32 || std::int64_t {plan.f.n} * width > k_wide_block);
+  const TransposePlan* t =
+      by_columns ? builtin_transpose_plan(*plan.symbolic, kb) : nullptr;
+  if (transpose ? t == nullptr && width > 1 : !by_nodes(plan.f, width)) {
     row_values(plan);
   }
   switch (width) {
     case 1:
-      dense_impl<1>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<1>(plan.f, lane, b, kb, ld, transpose, t);
       break;
     case 2:
-      dense_impl<2>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<2>(plan.f, lane, b, kb, ld, transpose, t);
       break;
     case 4:
-      dense_impl<4>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<4>(plan.f, lane, b, kb, ld, transpose, t);
       break;
     case 8:
-      dense_impl<8>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<8>(plan.f, lane, b, kb, ld, transpose, t);
       break;
     case 16:
-      dense_impl<16>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<16>(plan.f, lane, b, kb, ld, transpose, t);
       break;
     default:
-      dense_impl<32>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<32>(plan.f, lane, b, kb, ld, transpose, t);
       break;
   }
 }

@@ -10,6 +10,8 @@
  * is judged by the row kernel, so refusals name the same row.
  */
 
+#include <algorithm>
+#include <array>
 #include <barrier>
 #include <cmath>
 #include <cstddef>
@@ -130,6 +132,45 @@ private:
   return a.finish();
 }
 
+/// `units` of six rows: a pair p, a pair q, a row before and a row after
+/// them.  Each couples to one column only of a pair: the first one in the
+/// even units, the second one in the odd ones.
+[[nodiscard]] System gap_system(Index units, std::uint32_t seed)
+{
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<double> val(-1.0, 1.0);
+  Builder a(6 * units);
+  for (Index t = 0; t < units; ++t) {
+    const Index before = 6 * t;
+    const Index p = before + 1;
+    const Index q = before + 3;
+    const Index after = before + 5;
+    const Index side = t % 2;
+    for (Index i = before; i <= after; ++i) {
+      a.add(i, i, 9.0 + val(rng));
+    }
+    for (const Index pair : {p, q}) {
+      a.add(pair, pair + 1, val(rng));
+      a.add(pair + 1, pair, val(rng));
+      a.add(before, pair + side, val(rng));  // U, a source of one row
+      a.add(after, pair + side, val(rng));  // L, a source of one row
+    }
+    for (Index r = 0; r < 2; ++r) {
+      a.add(p + r, q + side, val(rng));  // U, a source of two rows
+      a.add(q + r, p + side, val(rng));  // L, a source of two rows
+      a.add(p + r, before, val(rng));
+      a.add(q + r, before, val(rng));
+      a.add(p + r, after, val(rng));
+      a.add(q + r, after, val(rng));
+    }
+    if (t > 0) {
+      a.add(before, before - 1, val(rng));
+      a.add(before - 1, before, val(rng));
+    }
+  }
+  return a.finish();
+}
+
 [[nodiscard]] System random_system(Index n, Index extra, std::uint32_t seed)
 {
   std::mt19937 rng(seed);
@@ -227,6 +268,35 @@ void same_solves(Numeric& a, Numeric& b, Index n)
   MultiSolver many(a);
   REQUIRE(many.solve(m, k));
   CHECK(m == want);
+
+  // the transposed solves: by rows at first, then on their own schedule
+  const auto* own = detail::builtin_symbolic(*a.symbolic());
+  REQUIRE(own != nullptr);
+  for (const Index cols : {1, 2, 3, 7, 16, 31}) {
+    CAPTURE(cols);
+    m.clear();
+    want.clear();
+    for (Index c = 0; c < cols; ++c) {
+      auto col = wave(n, 0.3 + c);
+      m.insert(m.end(), col.begin(), col.end());
+      REQUIRE(b.solve_transpose(col));
+      want.insert(want.end(), col.begin(), col.end());
+    }
+    REQUIRE(many.solve_transpose(m, cols));
+    CHECK(m == want);
+  }
+  CHECK(own->transposed_ready.load() == own->has_nodes);
+  x = wave(n, 1.7);
+  y = x;
+  REQUIRE(a.solve_transpose(x));
+  REQUIRE(b.solve_transpose(y));
+  CHECK(x == y);
+  e.assign(ux(n), 0.0);
+  e[ux(hot)] = 1.0;
+  f = e;
+  REQUIRE(a.solve_sparse_transpose(nz, e));
+  REQUIRE(a.solve_transpose(f));
+  CHECK(e == f);
 }
 
 void same_as_rows(const System& s, const Options& o)
@@ -288,6 +358,45 @@ TEST_CASE("node schedule: the numbers of the row kernels")
     same_as_rows(s, {});
     same_as_rows(s, {.scaling = Scaling::max});
   }
+}
+
+TEST_CASE("node schedule: pairs of which a source has one column only")
+{
+  const auto s = gap_system(30, 41U);
+  auto sym = analyze(Backend::builtin, s.pattern, {});
+  REQUIRE(sym.has_value());
+  const auto* own = detail::builtin_symbolic(**sym);
+  REQUIRE(own != nullptr);
+  REQUIRE(own->has_nodes);
+  detail::TransposePlan t;
+  REQUIRE(detail::build_transpose_plan(own->nodes, t));
+  // items of targets of two rows: [source of two][absent column]
+  const auto gaps = [](const detail::TransposeSweep& w, std::uint32_t zero)
+  {
+    std::array<std::array<int, 2>, 2> seen {};
+    Index at = 0;
+    for (const auto& run : w.runs) {
+      for (Index q = 0; q < run.count * Index {run.len}; ++q, ++at) {
+        const auto& it = w.items[at];
+        for (std::size_t c = 0; c < 2 && run.size == 2; ++c) {
+          seen.at(it.row >= 0 ? 1 : 0).at(c) += it.at.at(c) == zero ? 1 : 0;
+        }
+      }
+    }
+    return seen;
+  };
+  const auto upper = gaps(t.upper, own->nodes.u_size);
+  const auto lower = gaps(t.lower, own->nodes.l_size);
+  for (std::size_t c = 0; c < 2; ++c) {
+    CAPTURE(c);
+    CHECK(upper.at(0).at(c) > 0);
+    CHECK(upper.at(1).at(c) > 0);
+    // a row of L with the first column has the second: u01 fills it
+    CHECK((lower.at(0).at(c) > 0) == (c == 0));
+    CHECK((lower.at(1).at(c) > 0) == (c == 0));
+  }
+  same_as_rows(s, {});
+  same_as_rows(s, {.scaling = Scaling::max});
 }
 
 TEST_CASE("node schedule: only where rows pair up")
@@ -442,6 +551,8 @@ TEST_CASE("node schedule: one Symbolic, many threads")
   REQUIRE(base.factor(s.values));
   auto want = wave(n, 0.5);
   REQUIRE(base.solve(want));
+  auto want_t = wave(n, 0.9);
+  REQUIRE(base.solve_transpose(want_t));
 
   std::vector<int> bad(threads, 0);
   std::barrier start(threads);
@@ -462,6 +573,9 @@ TEST_CASE("node schedule: one Symbolic, many threads")
               x = wave(n, 0.5);
               const bool ok = own.refactor(s.values) && own.solve(x);
               wrong += ok && x == want ? 0 : 1;
+              // some thread builds the shared transposed schedule
+              x = wave(n, 0.9);
+              wrong += own.solve_transpose(x) && x == want_t ? 0 : 1;
             }
             bad[static_cast<std::size_t>(t)] = wrong;
           });

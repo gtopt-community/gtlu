@@ -30,7 +30,9 @@
  * solve, nothing per nonzero); no call copies or converts the matrix;
  * after the first `factor` the builtin backend and KLU allocate
  * nothing (SuperLU's dgstrf and Eigen's factorize allocate internally:
- * reported by the bake-off).
+ * reported by the bake-off).  Two things are built on first use, once
+ * per `Symbolic`: the column order of `Options::threshold_fallback` and
+ * the schedule of transposed solves (after 16 transposed columns).
  *
  * Thread-safety contract: no backend keeps global or static mutable
  * state.  The only process-wide object is the registry of backends: the

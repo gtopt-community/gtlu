@@ -209,6 +209,7 @@ struct ThresholdParams
                                       Index& index) noexcept;
 struct NodePlan;  // src/sparse_lu_nodes.hpp
 struct NodeFactors;
+struct TransposePlan;
 /// A read-only view of the builtin factors of one `Numeric`, for the
 /// kernels that solve with them outside the backend table (the
 /// multi-right-hand-side and low-rank update solves, multi_rhs.cpp):
@@ -249,6 +250,11 @@ struct FactorView
 /// Fills l / u / d of a view taken without values (any thread; once per
 /// factor).
 void builtin_row_values(const Symbolic& sym, const void* numeric) noexcept;
+/// The schedule of transposed solves with the `nodes` of a view of `sym`,
+/// for a caller about to solve `columns` of them; nullptr: sweep by rows
+/// (any thread; the results are the same).
+[[nodiscard]] const TransposePlan* builtin_transpose_plan(
+    const Symbolic& sym, Index columns) noexcept;
 /// The builtin backend's table (sparse_lu.cpp).
 [[nodiscard]] const Symbolic::Ops* builtin_ops() noexcept;
 /// Eigen's table, or nullptr when built without Eigen.

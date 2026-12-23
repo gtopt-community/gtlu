@@ -592,6 +592,9 @@ std::size_t builtin_symbolic_bytes(const void* sp) noexcept
             + s.pattern.col_ptr.capacity() + s.pattern.row_idx.capacity()))
       + s.block_start.capacity() + s.u01.capacity() + s.l10.capacity()
       + detail::node_plan_bytes(s.nodes)
+      + (s.transposed_ready.load(std::memory_order_acquire)
+             ? detail::transpose_plan_bytes(s.transposed)
+             : 0)
       + (s.block ? detail::block_symbolic_bytes(*s.block) : 0);
 }
 
@@ -1569,7 +1572,11 @@ void solve_held_transpose(const BuiltinSymbolic& s,
                           double* b) noexcept
 {
   if (f.nodes_hold) {
-    detail::node_solve_transpose(s.nodes, f.nodes, b);
+    if (const auto* t = detail::transpose_plan(s, 1); t != nullptr) {
+      detail::node_solve_transpose(*t, f.nodes, b);
+    } else {
+      detail::node_solve_transpose(s.nodes, f.nodes, b);
+    }
   } else {
     solve_rows_transpose(
         f.threshold ? f.rows : static_cast<const detail::BuiltinRows&>(s),
@@ -2118,6 +2125,44 @@ Status threshold_order(const BuiltinSymbolic& s, Index& index) noexcept
     s.order_ready.store(true, std::memory_order_release);
   }
   return st;
+}
+
+const TransposePlan* transpose_plan(const BuiltinSymbolic& s,
+                                    Index columns) noexcept
+{
+  if (s.transposed_ready.load(std::memory_order_acquire)) {
+    return &s.transposed;
+  }
+  // below 0 only after a failure, or while another thread builds
+  if (!s.has_nodes || s.transposed_wait.load(std::memory_order_relaxed) < 0
+      || s.transposed_wait.fetch_sub(columns, std::memory_order_relaxed)
+          > columns)
+  {
+    return nullptr;
+  }
+  const std::scoped_lock lock {s.transposed_mutex};
+  if (s.transposed_ready.load(std::memory_order_relaxed)) {
+    return &s.transposed;
+  }
+  try {
+    TransposePlan t;
+    if (build_transpose_plan(s.nodes, t)) {
+      s.transposed = std::move(t);
+      s.transposed_ready.store(true, std::memory_order_release);
+      return &s.transposed;
+    }
+  } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch)
+    // the row sweeps need no memory
+  }
+  s.transposed_wait.store(-1, std::memory_order_relaxed);
+  return nullptr;
+}
+
+const TransposePlan* builtin_transpose_plan(const Symbolic& sym,
+                                            Index columns) noexcept
+{
+  const auto* s = builtin_symbolic(sym);
+  return s != nullptr ? transpose_plan(*s, columns) : nullptr;
 }
 
 void builtin_row_values(const Symbolic& sym, const void* numeric) noexcept
