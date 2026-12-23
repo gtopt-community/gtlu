@@ -108,6 +108,9 @@ follows [Semantic Versioning](https://semver.org/).
   the dense and the hypersparse sweeps now give the same bits.
   `hyper_density` is 0.3 (was 0.1) and `hyper_budget` 0.3 (was 0.5), now
   a share of m.
+- `BasisLuStats::last_solve_work` and the sums of it are recalibrated
+  to the faster solves (about 0.6 times the former values), so a clock
+  that compares them with `factor_work` refactors less often.
 - `BasisLu` dense sweeps (FTRAN L / U, BTRAN U^T / L^T): a zero entry of
   the work vector is skipped without a store; the listed axpy writes
   the position unconditionally and advances the list count on a new

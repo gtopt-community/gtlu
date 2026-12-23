@@ -77,8 +77,8 @@ constexpr std::size_t stage_lt = 3;
 
 // work of a solve beyond its stages (solve_work_total): the fixed part
 // and the result entries
-constexpr std::int64_t solve_work_fixed = 115;
-constexpr std::int64_t solve_work_result = 6;
+constexpr std::int64_t solve_work_fixed = 100;
+constexpr std::int64_t solve_work_result = 2;
 
 /// x_i − a_i · t with the cancellation test: a result with |x_i| <=
 /// k · |x_i before| is what is left of two nearly equal terms, the
@@ -503,16 +503,16 @@ void BasisLu::finish_vec(SparseVec& v) noexcept
 
 std::int64_t BasisLu::solve_work_total() const noexcept
 {
-  // units of about 7 instructions (fitted to the instruction counts of
-  // the solves and updates of 145 replayed simplex paths, spread 4.8-11
-  // per unit): a search node, a pivot visited by a sweep or an eta
-  // entry read, a multiply-add, a dense stage's fixed part
+  // units of about 7 instructions, as factor_work (fitted to the solves
+  // of 29 replayed simplex paths of 5 LPs, within 0.87-1.20 of the
+  // count): a pivot visited, a position swept over or an eta entry read,
+  // a multiply-add
   std::int64_t flops = 0;
   for (const auto f : m_stats_.flops_by_stage) {
     flops += f;
   }
-  return (7 * m_stats_.hyper_reach) + (4 * m_stats_.sweep_work) + (3 * flops)
-      + (180 * m_stats_.dense_stages);
+  return ((9 * m_stats_.hyper_reach) + (4 * m_stats_.sweep_work) + (5 * flops))
+      / 2;
 }
 
 // ------------------------------------------------------------------ FTRAN

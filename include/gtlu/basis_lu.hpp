@@ -324,13 +324,11 @@ struct BasisLuStats
   /// code's refactor clock, as HiGHS's synthetic ticks): the last factor
   /// or refactor (per row, per entry of B, L and U, per kernel row, the
   /// kernel elimination and Markowitz search); the last `ftran` /
-  /// `btran` on a SparseVec (fixed part, search nodes, sweep lengths,
-  /// multiply-adds, dense stages, result entries); the sum of the solves
-  /// and updates (spike, eta entries, U edits, compaction) since the
-  /// last factor.  Calibrated on the instruction counts of replayed
-  /// simplex paths: per unit 6.0-7.7 for factors, 4.8-11 for solves, so
-  /// factor_work / solve work tracks the time ratio within about 1.4x
-  /// either way.
+  /// `btran` on a SparseVec (fixed part, pivots visited, sweep lengths,
+  /// multiply-adds, result entries); the sum of the solves and updates
+  /// (spike, eta entries, U edits, compaction) since the last factor.
+  /// Calibrated on the instruction counts of replayed simplex paths: per
+  /// unit 6.0-7.7 for factors, 6.1-8.4 for solves.
   std::int64_t factor_work {0};
   std::int64_t last_solve_work {0};
   std::int64_t solve_work_since_factor {0};
