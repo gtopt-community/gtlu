@@ -334,7 +334,7 @@ Expected<> BasisLu::gather(const CscView& a,
   basis_lu_size(m_rcount_, m);
   basis_lu_ensure(m_queue_, m + 1, m_opts_.storage_headroom);
   basis_lu_ensure(m_slots_, m + 1, m_opts_.storage_headroom);
-  m_order_.reserve(m + m_opts_.update_limit + 1);
+  m_order_.reserve(m + std::min(m_opts_.update_limit, m) + 1);
   m_order_.resize(m);  // shrinks without writing; the pivots fill it
 
   std::uint8_t* const row_done = m_row_done_.data();
@@ -1745,10 +1745,12 @@ void BasisLu::finish_factor()
   }
   basis_lu_ensure(m_lr_idx_, lnnz, m_opts_.storage_headroom);
   basis_lu_ensure(m_lr_val_, lnnz, m_opts_.storage_headroom);
-  m_l_first_ = nl > 0 ? m_pos_[m_l_prow_[0]] : 0;
-  m_l_last_ = nl > 0 ? m_pos_[m_l_prow_[nl - 1]] + 1 : 0;
+  m_l_first_ = nl > 0 ? m : 0;
+  m_l_last_ = 0;
   for (Index l = 0; l < nl; ++l) {
     const Index k = m_pos_[m_l_prow_[l]];
+    m_l_first_ = std::min(m_l_first_, k);
+    m_l_last_ = std::max(m_l_last_, k + 1);
     const Index b = m_l_start_[l];
     const Index e = m_l_start_[l + 1];
     m_lcol_[k].start = b;
