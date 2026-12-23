@@ -213,6 +213,26 @@ namespace
   });
 }
 
+[[nodiscard]] std::unexpected<Error> basis_lu_not_finite(Index row, Index slot)
+{
+  return std::unexpected(Error {
+      .status = Status::invalid_value,
+      .col = MaybeIdx<LuColTag> {LuCol {slot}},
+      .message =
+          std::format("BasisLu: NaN or Inf in B (row {}, slot {})", row, slot),
+  });
+}
+
+[[nodiscard]] std::unexpected<Error> basis_lu_duplicate(Index row, Index slot)
+{
+  return std::unexpected(Error {
+      .status = Status::invalid,
+      .col = MaybeIdx<LuColTag> {LuCol {slot}},
+      .message = std::format(
+          "BasisLu: malformed matrix (row {} twice in slot {})", row, slot),
+  });
+}
+
 }  // namespace
 
 Expected<> BasisLu::gather(const CscView& a,
@@ -257,6 +277,10 @@ Expected<> BasisLu::gather(const CscView& a,
   // row counts for B by rows (factor_gathered), in the same pass, at
   // the row's own index (factor_gathered fills each row from its end)
   basis_lu_assign(m_br_start_, m + 1, Index {0});
+  // the last column that listed each row: a row twice in one column would
+  // give the factors of no matrix
+  basis_lu_assign(m_mark_, m, Index {-1});
+  Index* const mark = m_mark_.data();
   Index q = 0;
   double bmax = 0.0;
   for (Index j = 0; j < m; ++j) {
@@ -270,22 +294,23 @@ Expected<> BasisLu::gather(const CscView& a,
       for (auto p = b; p < e; ++p) {
         const double v = a.values[p];
         if (v != 0.0) {
-          const double av = std::abs(v);
-          if (!(av <= std::numeric_limits<double>::max())) {
-            m_factored_ = false;
-            return std::unexpected(Error {
-                .status = Status::invalid_value,
-                .col = MaybeIdx<LuColTag> {LuCol {j}},
-                .message =
-                    std::format("BasisLu: NaN or Inf in B (row {}, slot {})",
-                                a.row_idx[p],
-                                j),
-            });
+          // false for a NaN too, so the finite values pay nothing
+          if (const double av = std::abs(v); !(av <= bmax)) {
+            if (!(av <= std::numeric_limits<double>::max())) {
+              m_factored_ = false;
+              return basis_lu_not_finite(a.row_idx[p], j);
+            }
+            bmax = av;
           }
-          m_b_idx_[q] = a.row_idx[p];
+          const Index r = a.row_idx[p];
+          if (mark[r] == j) {
+            m_factored_ = false;
+            return basis_lu_duplicate(r, j);
+          }
+          mark[r] = j;
+          m_b_idx_[q] = r;
           m_b_val_[q] = v;
-          ++m_br_start_[a.row_idx[p]];
-          bmax = std::max(bmax, av);
+          ++m_br_start_[r];
           ++q;
         }
       }

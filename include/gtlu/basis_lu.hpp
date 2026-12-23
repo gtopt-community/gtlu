@@ -144,7 +144,8 @@ struct SparseVec
 
 /// A column-compressed view of a matrix (not owned): `n_cols + 1`
 /// column pointers, row indices and values.  Row indices inside a
-/// column need not be sorted; no duplicates.
+/// column need not be sorted; a row listed twice in a column is an error
+/// (`Status::invalid`), not a sum.
 struct CscView
 {
   Index n_rows {0};
@@ -384,8 +385,9 @@ public:
   }
 
   /// Factors B = the m x m matrix `b` (slot j = column j).  A malformed
-  /// matrix is refused with `Status::invalid`, a NaN or Inf in B with
-  /// `Status::invalid_value` (`Error::col` the slot).
+  /// matrix (a row twice in a column included) is refused with
+  /// `Status::invalid`, a NaN or Inf in B with `Status::invalid_value`
+  /// (`Error::col` the slot).
   [[nodiscard]] Expected<> factor(const CscView& b);
   /// Factors B with column j = column `basic[j]` of [A | I]: basic[j] <
   /// a.n_cols a structural column, else the unit column e_i, i =

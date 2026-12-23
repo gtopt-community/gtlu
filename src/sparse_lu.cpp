@@ -1573,7 +1573,7 @@ Status builtin_solve_sparse(const BuiltinSymbolic& s,
       const Index k = in_inv != nullptr ? in_inv[r] : r;
       const double v = in_scale != nullptr ? in_scale[k] * b[r] : b[r];
       if (v != 0.0) {
-        x[k] += v;
+        x[k] = v;  // a position listed twice counts once
         f.hs_seeds[n_seeds++] = k;
       }
     }

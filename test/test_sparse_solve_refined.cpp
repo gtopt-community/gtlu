@@ -335,4 +335,39 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("sparse solve: a position listed twice counts once")  // NOLINT
+{
+  const Index n = 600;
+  for (const Kind kind : k_kinds) {
+    CAPTURE(static_cast<int>(kind));
+    const auto m = matrix_of(kind, n);
+    auto o = options_of(kind, n);
+    o.refine_max_iter = 2;
+    const auto sym = analyze(Backend::builtin, m.p, o);
+    REQUIRE(sym.has_value());
+    Numeric num(*sym);
+    REQUIRE(num.factor(m.v).has_value());
+    const auto rhs = sparse_rhs(n);
+    std::vector<Index> twice = rhs.nz;
+    twice.insert(twice.end(), rhs.nz.begin(), rhs.nz.end());
+    for (const bool tr : {false, true}) {
+      CAPTURE(tr);
+      auto x = rhs.b;
+      auto y = rhs.b;
+      REQUIRE((tr ? num.solve_sparse_transpose(rhs.nz, x)
+                  : num.solve_sparse(rhs.nz, x))
+                  .has_value());
+      REQUIRE((tr ? num.solve_sparse_transpose(twice, y)
+                  : num.solve_sparse(twice, y))
+                  .has_value());
+      CHECK(x == y);
+      y = rhs.b;
+      REQUIRE((tr ? num.solve_sparse_transpose(m.v, twice, y)
+                  : num.solve_sparse(m.v, twice, y))
+                  .has_value());
+      CHECK(true_berr(m, y, rhs.b, tr) <= 32.0 * k_eps);
+    }
+  }
+}
+
 }  // namespace gtlu::sparse_solve_refined_test

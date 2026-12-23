@@ -895,13 +895,13 @@ public:
   /// Sparse-right-hand-side solve A x = rhs on the factors of the last
   /// `factor` / `refactor` (builtin scalar factors: static, threshold or
   /// scaled).  `nz` lists the positions of `rhs` that may be nonzero
-  /// (each in [0, n), at most once; every other entry of `rhs` must be
-  /// 0).  On the builtin backend, a sparse right-hand side (nz.size() <=
-  /// n / 8) is solved by a reach on the transposed L / U graphs (FTRAN)
-  /// or the row graphs of U / L (BTRAN), then sweeps only the reached
-  /// rows in ascending / descending index order: every nonzero entry is
-  /// bit for bit identical to `solve` (exact zeros are +0.0).  When
-  /// `out_nz` is non-empty it must have size >= n and receives the
+  /// (each in [0, n), in any order, a repeated one counts once; every
+  /// other entry of `rhs` must be 0).  On the builtin backend, a sparse
+  /// right-hand side (nz.size() <= n / 8) is solved by a reach on the
+  /// transposed L / U graphs (FTRAN) or the row graphs of U / L (BTRAN), then
+  /// sweeps only the reached rows in ascending / descending index order: every
+  /// nonzero entry is bit for bit identical to `solve` (exact zeros are +0.0).
+  /// When `out_nz` is non-empty it must have size >= n and receives the
   /// ascending nonzero positions of the solution in [0, count); it may
   /// alias `nz`.  Finiteness (NaN / Inf) is checked on the `nz` entries
   /// before touching `rhs` (refused as `invalid_value`, `rhs` unchanged)

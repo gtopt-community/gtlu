@@ -2257,4 +2257,33 @@ TEST_CASE("BasisLu: NaN and Inf in B are refused")  // NOLINT
   }
 }
 
+TEST_CASE("BasisLu: a row twice in a column is refused")  // NOLINT
+{
+  // slot 0 = 1 + 1 on row 0; summed it would be 2, and x = (1, 1)
+  const std::vector<Index> ptr {0, 3, 4};
+  const std::vector<Index> idx {0, 0, 1, 1};
+  const std::vector<double> val {1.0, 1.0, 1.0, 3.0};
+  const CscView b {
+      .n_rows = 2,
+      .n_cols = 2,
+      .col_ptr = ptr,
+      .row_idx = idx,
+      .values = val,
+  };
+  BasisLu lu;
+  const auto r = lu.factor(b);
+  REQUIRE_FALSE(r.has_value());
+  CHECK(r.error().status == Status::invalid);
+  CHECK_FALSE(lu.factored());
+  // through [A | I], and in a refactor
+  const std::vector<Index> basic {1, 0};
+  CHECK_FALSE(lu.factor(b, basic).has_value());
+  const std::vector<Index> logicals {2, 3};
+  REQUIRE(lu.factor(b, logicals).has_value());
+  CHECK_FALSE(lu.refactor(b, basic).has_value());
+  // the same row in different columns is no duplicate
+  auto good = random_basis(50, 0.2, 6, 19);
+  CHECK(lu.factor(good.view()).has_value());
+}
+
 }  // namespace basis_lu_test
