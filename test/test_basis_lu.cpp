@@ -2286,4 +2286,49 @@ TEST_CASE("BasisLu: a row twice in a column is refused")  // NOLINT
   CHECK(lu.factor(good.view()).has_value());
 }
 
+TEST_CASE("BasisLu: another update method asked for between updates")  // NOLINT
+{
+  constexpr auto ft = UpdateMethod::forrest_tomlin;
+  constexpr auto pf = UpdateMethod::product_form;
+  for (const UpdateMethod first : {ft, pf}) {
+    CAPTURE(static_cast<int>(first));
+    const UpdateMethod second = first == ft ? pf : ft;
+    auto b = random_basis(60, 0.3, 4, 29);
+    // no fill limit: every update answers ok
+    BasisLu lu(BasisLuOptions {.update = first, .update_fill_limit = 1e6});
+    REQUIRE(lu.factor(b.view()).has_value());
+    std::mt19937 rng(12);  // NOLINT(bugprone-random-generator-seed)
+    SparseVec x(b.m);
+    const auto steps = [&](Index n)
+    {
+      for (Index k = 0; k < n; ++k) {
+        REQUIRE(simplex_step(lu, b, x, rng) == UpdateStatus::ok);
+      }
+    };
+    steps(6);
+    REQUIRE(lu.update_nnz() > 0);
+    auto o = lu.options();
+    o.update = second;
+    lu.set_options(o);
+    // the updates made stay readable, and more of them follow
+    CHECK(check_solves(lu, b, 4, rng) <= 1e-12);
+    steps(4);
+    CHECK(check_solves(lu, b, 4, rng) <= 1e-12);
+    // the next factor takes the method asked for
+    REQUIRE(lu.factor(b.view()).has_value());
+    steps(6);
+    CHECK(check_solves(lu, b, 4, rng) <= 1e-12);
+    // no update live: the change is immediate, a spike saved before it
+    // belongs to the other method
+    REQUIRE(lu.factor(b.view()).has_value());
+    x.clear();
+    x.push(3, 1.0);
+    lu.ftran(x, /*save_spike=*/true);
+    o.update = first;
+    lu.set_options(o);
+    steps(4);
+    CHECK(check_solves(lu, b, 4, rng) <= 1e-12);
+  }
+}
+
 }  // namespace basis_lu_test

@@ -369,6 +369,7 @@ public:
   BasisLu() = default;
   explicit BasisLu(BasisLuOptions opts)
       : m_opts_(opts)
+      , m_update_(opts.update)
   {
   }
 
@@ -376,10 +377,16 @@ public:
   {
     return m_opts_;
   }
-  /// Changes the options (takes effect at the next call).
+  /// Changes the options (takes effect at the next call; the update
+  /// method at the next factor when updates are live, since the solves
+  /// read the update file of the method that wrote it).
   void set_options(const BasisLuOptions& opts)
   {
     m_opts_ = opts;
+    if (m_n_updates_ == 0 && m_update_ != opts.update) {
+      m_update_ = opts.update;
+      m_spike_valid_ = false;  // saved for the other method
+    }
     m_drop_ = opts.drop_in_solves ? opts.drop_tolerance : 0.0;
     m_cancel_ = cancel_tolerance(opts);
   }
@@ -693,13 +700,16 @@ private:
   std::int64_t m_lu_nnz_ {0};
   std::int64_t m_u_nnz_ {0};  ///< U off-diagonal, kept by the updates
   Index m_m_ {0};
-  Index m_n_updates_ {0};
+  Index m_n_updates_ {0};  ///< since the factor, all by `m_update_`
   Index m_uc_end_ {0};
   Index m_ur_end_ {0};
   Index m_kc_end_ {0};
   Index m_kr_end_ {0};
   Index m_np_ {0};  ///< pivots recorded
   std::uint32_t m_stamp_ {0};
+  /// the update method of the current factors (`set_options` may ask
+  /// for another one while its updates are live)
+  UpdateMethod m_update_ {UpdateMethod::forrest_tomlin};
   bool m_factored_ {false};
   bool m_pushed_ {false};  ///< a solve listed a position (maybe twice)
   bool m_spike_valid_ {false};

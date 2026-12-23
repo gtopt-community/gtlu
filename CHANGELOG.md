@@ -39,6 +39,9 @@ follows [Semantic Versioning](https://semver.org/).
   (`Status::invalid`); they returned ok on wrong factors.  A position
   listed twice in the `nz` of `Numeric::solve_sparse` counts once; it
   doubled that entry of the right-hand side.
+- `BasisLu::set_options` with another `update` method while updates are
+  live read past the end of the update file.  The method now changes at
+  the next factor (at once when no update is live).
 - `BasisLu::ftran` / `btran` (SparseVec and dense overloads) returned
   without solving, and without any sign, when the vector's size was not
   m: the caller got its right-hand side back as the "solution".  A

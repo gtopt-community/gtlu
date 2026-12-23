@@ -914,7 +914,7 @@ void BasisLu::ftran_m(SparseVec& v, bool save_spike, SolveHint hint)
     v.rebuild_index();
   }
   ftran_l(v);
-  const bool ft = m_opts_.update == UpdateMethod::forrest_tomlin;
+  const bool ft = m_update_ == UpdateMethod::forrest_tomlin;
   if (ft) {
     ftran_r(v);
     if (save_spike) {
@@ -1331,7 +1331,7 @@ void BasisLu::btran_m(SparseVec& v, SolveHint hint)
   if (v.count < 0) {
     v.rebuild_index();
   }
-  const bool ft = m_opts_.update == UpdateMethod::forrest_tomlin;
+  const bool ft = m_update_ == UpdateMethod::forrest_tomlin;
   if (!ft) {
     btran_pf(v);
   }
@@ -1415,7 +1415,7 @@ UpdateStatus BasisLu::update(const SparseVec& x, Index slot)
   }
   const Index e0 = m_eta_idx_.size();
   m_uwork_ = 0;
-  const UpdateStatus st = m_opts_.update == UpdateMethod::forrest_tomlin
+  const UpdateStatus st = m_update_ == UpdateMethod::forrest_tomlin
       ? update_ft(slot, x.array[slot], 1.0)
       : update_pf(x, slot);
   // work: the spike read, the eta entries written, the U edits
@@ -1585,7 +1585,7 @@ void BasisLu::u_col_room(Index s, Index extra)
 UpdateStatus BasisLu::update(Index slot, double alpha, double scale)
 {
   if (!m_factored_ || slot < 0 || slot >= m_m_
-      || m_opts_.update != UpdateMethod::forrest_tomlin || !std::isfinite(scale)
+      || m_update_ != UpdateMethod::forrest_tomlin || !std::isfinite(scale)
       || scale == 0.0)
   {
     return UpdateStatus::invalid;

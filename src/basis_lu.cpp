@@ -472,6 +472,7 @@ void BasisLu::factor_begin()
   m_factored_ = false;
   m_spike_valid_ = false;
   m_n_updates_ = 0;
+  m_update_ = m_opts_.update;
   m_np_ = 0;
   m_def_slots_.clear();
   m_def_rows_.clear();
@@ -1424,6 +1425,7 @@ bool BasisLu::refactor_gathered()
   m_factored_ = false;
   m_spike_valid_ = false;
   m_n_updates_ = 0;
+  m_update_ = m_opts_.update;
   m_np_ = 0;
   m_def_slots_.clear();
   m_def_rows_.clear();
