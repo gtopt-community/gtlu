@@ -108,6 +108,10 @@ follows [Semantic Versioning](https://semver.org/).
   the dense and the hypersparse sweeps now give the same bits.
   `hyper_density` is 0.3 (was 0.1) and `hyper_budget` 0.3 (was 0.5), now
   a share of m.
+- `BasisLu` FTRAN applies only the row etas its right-hand side reaches
+  (found from the positions they read) when these are few, instead of
+  the whole update file; the factor keeps room for the updates, so the
+  first update no longer copies the pivot arrays.
 - `BasisLuStats::last_solve_work` and the sums of it are recalibrated
   to the faster solves (about 0.6 times the former values), so a clock
   that compares them with `factor_work` refactors less often.

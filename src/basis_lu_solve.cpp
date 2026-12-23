@@ -504,7 +504,7 @@ void BasisLu::finish_vec(SparseVec& v) noexcept
 std::int64_t BasisLu::solve_work_total() const noexcept
 {
   // units of about 7 instructions, as factor_work (fitted to the solves
-  // of 29 replayed simplex paths of 5 LPs, within 0.87-1.20 of the
+  // of 30 replayed simplex paths of 6 LPs, within 0.72-1.20 of the
   // count): a pivot visited, a position swept over or an eta entry read,
   // a multiply-add
   std::int64_t flops = 0;
@@ -588,90 +588,113 @@ void BasisLu::ftran_r() noexcept
     return;
   }
   double* x = m_x_.data();
-  Word* b0 = m_bits0_.data();
-  Word* b1 = m_bits1_.data();
-  if (m_level_ != queue_none) {
-    // nothing happens unless a nonzero sits on a moved pivot or on a
-    // position some row eta reads; and while none is read by an eta,
-    // each only follows the moves of its pivot
-    const Word* r0 = m_eta_bits0_.data();
-    const Word* r1 = m_eta_bits1_.data();
-    const Word* d0 = m_moved_bits0_.data();
-    const Index* to = m_moved_to_.data();
-    const bool two = m_level_ == queue_both;
-    bool read = false;
-    bool hit = false;
-    const Index n1 = m_bits1_.size();
-    for (Index j = 0; j < n1 && !read; ++j) {
-      Word both = two ? b1[j] & r1[j] : r1[j];
-      while (both != 0) {
-        const Index w = word_start(j) + std::countr_zero(both);
-        if ((b0[w] & r0[w]) != 0) {
-          read = true;
-          break;
-        }
-        both &= both - 1;
-      }
-    }
-    for (Index j = 0; j < n1 && !read; ++j) {
-      Word both = two ? b1[j] & m_moved_bits1_[j] : m_moved_bits1_[j];
-      while (both != 0 && !read) {
-        const Index w = word_start(j) + std::countr_zero(both);
-        both &= both - 1;
-        Word at = b0[w] & d0[w];
-        while (at != 0) {
-          const Index p = word_start(w) + std::countr_zero(at);
-          at &= at - 1;
-          const double z = x[p];
-          if (z == 0.0) {
-            continue;
-          }
-          hit = true;
-          // one move: the new position has a higher number, so this scan
-          // still comes to it if the pivot moved again
-          const Index q = to[p];
-          x[p] = 0.0;
-          x[q] = z;
-          queue_mark(q);
-          if (word_of(word_of(q)) == j) {
-            both |= m_moved_bits1_[j] & (Word {1} << bit_no(word_of(q)));
-          }
-          if (word_of(q) == w) {
-            at |= d0[w] & (Word {1} << bit_no(q));
-          }
-          if (((r0[word_of(q)] >> bit_no(q)) & 1U) != 0) {
-            read = true;  // an eta may read it there: all in order
-            break;
-          }
-        }
-      }
-    }
-    if (!read) {
-      m_stats_.eta_skips += hit ? 0 : 1;
-      return;
-    }
-  }
   const Index* start = m_eta_start_.data();
   const Index* idx = m_eta_idx_.data();
   const double* val = m_eta_val_.data();
   const Index* from = m_eta_pivot_.data();
   const Index base = m_order_.size() - ne;  // position of the first move
-  m_stats_.sweep_work += m_eta_idx_.size() + ne;
-  for (Index t = 0; t < ne; ++t) {
+  // update t: the pivot's value moves, less what its row eta reads
+  const auto apply = [&](Index t)
+  {
     double dot = 0.0;
     for (Index q = start[t]; q < start[t + 1]; ++q) {
       dot += val[q] * x[idx[q]];
     }
-    // the value may have moved already (the scan above)
-    const double old = x[from[t]] != 0.0 ? x[from[t]] : x[base + t];
+    const double old = x[from[t]];
     if (old == 0.0 && dot == 0.0) {
-      continue;
+      return false;
     }
     x[from[t]] = 0.0;
-    const double now =
+    x[base + t] =
         basis_lu_cancel(old, old - dot, m_cancel_, m_stats_.roundoff_drops);
-    x[base + t] = now;
     queue_mark(base + t);
+    return x[base + t] != 0.0;
+  };
+  Index t0 = 0;
+  if (m_level_ != queue_none) {
+    // only the updates that move a nonzero or read one do anything: they
+    // are found from the nonzeros (eta_reads) and taken in order from a
+    // set of bits, until that costs a share of the plain pass
+    const std::int64_t room = (m_eta_idx_.size() + ne) / 16;
+    const Index nd = words_for(ne);
+    Word* due = m_due_bits_.data();
+    std::int64_t spent = 0;
+    Index n_due = 0;
+    const auto find = [&](Index p)
+    {
+      const Word bit = basis_lu_bit(p);
+      if ((m_moved_bits0_[word_of(p)] & bit) != 0) {
+        const Index t = m_moved_to_[p] - base;
+        due[word_of(t)] |= basis_lu_bit(t);
+        ++n_due;
+      }
+      if ((m_eta_bits0_[word_of(p)] & bit) != 0) {
+        for (Index e = m_eta_head_[p]; e >= 0; e = m_eta_reads_[e].next) {
+          const Index t = m_eta_reads_[e].eta;
+          due[word_of(t)] |= basis_lu_bit(t);
+          ++spent;
+          ++n_due;
+        }
+      }
+    };
+    const Word* b0 = m_bits0_.data();
+    // f(w, bits) for the queued positions an update moved or reads
+    const auto hits = [&](const auto& f)
+    {
+      for (Index j = 0; j < m_bits1_.size(); ++j) {
+        Word both = m_eta_bits1_[j] | m_moved_bits1_[j];
+        if (m_level_ == queue_both) {
+          both &= m_bits1_[j];
+        }
+        for (; both != 0; both &= both - 1) {
+          const Index w = word_start(j) + std::countr_zero(both);
+          f(w, b0[w] & (m_eta_bits0_[w] | m_moved_bits0_[w]));
+        }
+      }
+    };
+    // what they will take at least, by the mean readers of a position:
+    // no list is walked when that is too much already
+    std::int64_t n_hits = 0;
+    hits([&](Index /*w*/, Word at) { n_hits += std::popcount(at); });
+    const std::int64_t n_read = std::max<Index>(m_n_read_, 1);
+    if (n_hits * (n_read + m_eta_idx_.size()) > room * n_read) {
+      spent = room + 1;
+    } else if (n_hits > 0) {
+      hits(
+          [&](Index w, Word at)
+          {
+            for (; at != 0; at &= at - 1) {
+              const Index p = word_start(w) + std::countr_zero(at);
+              if (x[p] != 0.0) {
+                find(p);
+              }
+            }
+          });
+    }
+    if (n_due == 0 && spent == 0) {
+      ++m_stats_.eta_skips;
+      return;
+    }
+    for (Index w = 0; w < nd && spent <= room; ++w) {
+      while (due[w] != 0 && spent <= room) {
+        const Index t = word_start(w) + std::countr_zero(due[w]);
+        due[w] &= due[w] - 1;
+        spent += 1 + start[t + 1] - start[t];
+        if (apply(t)) {
+          find(base + t);
+        }
+        t0 = t + 1;
+      }
+    }
+    if (spent <= room) {
+      m_stats_.sweep_work += spent;
+      return;
+    }
+    std::fill_n(due, nd, Word {0});
+  }
+  m_stats_.sweep_work += m_eta_idx_.size() - start[t0] + ne - t0;
+  for (Index t = t0; t < ne; ++t) {
+    apply(t);
   }
 }
 
@@ -1337,6 +1360,7 @@ void BasisLu::size_positions(Index n)
   m_moved_bits0_.resize(word_start(n1), Word {0});
   m_moved_bits1_.resize(n1, Word {0});
   m_moved_to_.resize(n);
+  m_eta_head_.resize(n);
   m_heap_.resize(n);
   m_wk_.resize(n, 0.0);
   if (m_visit_.size() < n) {
@@ -1377,6 +1401,9 @@ UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
   const Index o = m_spos_[slot];  // the pivot's position, and its new one
   const Index at_end = m_order_.size();
   size_positions(at_end + 1);
+  if (m_due_bits_.size() < words_for(m_n_updates_ + 1)) {
+    m_due_bits_.resize(words_for(2 * (m_n_updates_ + 1)), Word {0});
+  }
   const double d_old = m_urow_[o].diag;
   // 1. the row eta: eliminate row o right of its pivot, in pivot order
   //    (a heap of positions), read-only on the factors
@@ -1538,9 +1565,17 @@ UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
   basis_lu_mark<queue_both>(m_moved_bits0_.data(), m_moved_bits1_.data(), o);
   m_moved_to_[o] = at_end;
   for (Index t = 0; t < m_eta_tmp_idx_.size(); ++t) {
-    m_eta_idx_.push_back(m_eta_tmp_idx_[t]);
+    const Index p = m_eta_tmp_idx_[t];
+    const bool read = (m_eta_bits0_[word_of(p)] & basis_lu_bit(p)) != 0;
+    m_eta_reads_.push_back({
+        .eta = m_n_updates_,
+        .next = read ? m_eta_head_[p] : -1,
+    });
+    m_eta_head_[p] = m_eta_idx_.size();
+    m_n_read_ += read ? 0 : 1;
+    m_eta_idx_.push_back(p);
     m_eta_val_.push_back(m_eta_tmp_val_[t]);
-    mark_eta(m_eta_tmp_idx_[t]);
+    mark_eta(p);
   }
   m_eta_pivot_.push_back(o);
   m_eta_start_.push_back(m_eta_idx_.size());
