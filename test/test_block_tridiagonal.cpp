@@ -147,6 +147,34 @@ TEST_CASE("block tridiagonal families: Thomas, CR, sparse, general")  // NOLINT
   }
 }
 
+TEST_CASE("block tridiagonal: coupling below the diagonal only")  // NOLINT
+{
+  // U_k empty for every k: nothing of block k - 1 enters S_k (the run
+  // under UBSan checks that nothing is read for it either)
+  const Index nb = 6;
+  const Index b = 3;
+  Triplets t;
+  t.n = nb * b;
+  std::vector<Index> partition {0};
+  for (Index k = 0; k < nb; ++k) {
+    for (Index i = 0; i < b; ++i) {
+      for (Index j = 0; j < b; ++j) {
+        t.add((k * b) + i, (k * b) + j, i == j ? 5.0 : 1.0);
+        if (k > 0) {
+          t.add((k * b) + i, ((k - 1) * b) + j, 0.5 + static_cast<double>(j));
+        }
+      }
+    }
+    partition.push_back((k + 1) * b);
+  }
+  const auto c =
+      make_case("lower", "lower", t, partition, /*tridiagonal=*/true);
+  const auto r = run(c, Solver::sparse);
+  REQUIRE(r.ok);
+  CHECK(r.stats.last_fallback == 0);
+  CHECK(r.berr <= 1e3 * k_eps);
+}
+
 TEST_CASE("cyclic reduction: threads give the same answer")  // NOLINT
 {
   const auto c = synthetic_tridiagonal(257, 4, 1.5, 0, 91);

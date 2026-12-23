@@ -57,6 +57,8 @@ follows [Semantic Versioning](https://semver.org/).
   `BlockSparse` ignored `Ordering::btf_amd`, the default, and kept the
   given order inside each irreducible block: on a 30 x 30 grid of 2 x 2
   blocks L + U had 2.7 times the entries of `btf_md`.
+- `SparseBlockTridiagonal` did pointer arithmetic on a null pointer when
+  a block had entries below but none above the diagonal.
 - `BasisLu::ftran` / `btran` (SparseVec and dense overloads) returned
   without solving, and without any sign, when the vector's size was not
   m: the caller got its right-hand side back as the "solution".  A

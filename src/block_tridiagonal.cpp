@@ -1081,7 +1081,9 @@ Expected<> SparseBlockTridiagonal::factor(std::span<const double> values)
     for (std::size_t t = 0; t < row.d_slot.size(); ++t) {
       row.sval[uz(row.d_dst[t])] += values[uz(row.d_slot[t])];
     }
-    if (k > 0) {
+    // without coupling above (no column in U_{k−1}) Z_{k−1} is empty and
+    // its data() null: nothing to subtract
+    if (k > 0 && !m.blocks[uz(k) - 1].cols.empty()) {
       // E = L_k(R, :) Z_{k−1}, subtracted on R x C_{k−1}
       const auto& prev = m.blocks[uz(k) - 1];
       const std::size_t nc = prev.cols.size();
