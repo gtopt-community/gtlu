@@ -746,6 +746,7 @@ Expected<> BasisLu::factor_new(const CscView& a,
     }
     m_stats_.rank_deficiency = nd;
   }
+  m_fwork_ref_ = m_fwork_;
   finish_factor();
   return {};
 }
@@ -1548,6 +1549,11 @@ bool BasisLu::kernel_in_order(bool strict)
   for (Index c = 0; c < nk; ++c) {
     m_slots_[m_kcol_[c].id] = c;
   }
+  // An order made for another basis can fill the kernel without bound:
+  // past four times the work of the last factor that chose its own pivots (and
+  // a few passes over the kernel), choosing them again is cheaper.
+  const std::int64_t most =
+      (4 * m_fwork_ref_) + (8 * static_cast<std::int64_t>(m_kc_end_));
   const double u = m_opts_.pivot_threshold;
   for (Index t = 0; t < m; ++t) {
     const Index s = m_seq_slot_[t];
@@ -1591,6 +1597,9 @@ bool BasisLu::kernel_in_order(bool strict)
     }
     if (pr < 0) {
       return false;  // no acceptable pivot left: a fresh factor decides
+    }
+    if (!strict && m_fwork_ > most) {
+      return false;  // the order no longer fits the basis
     }
     kernel_eliminate(pr, c, /*buckets=*/false);
   }

@@ -416,8 +416,9 @@ public:
   [[nodiscard]] Expected<> factor(const CscView& a,
                                   std::span<const Index> basic);
   /// Refactors with the current pivot sequence (the update moves
-  /// included); a pivot that fails the threshold test makes it a
-  /// `factor` (counted in `BasisLuStats::refactor_fallbacks`).
+  /// included); a pivot that fails the threshold test, or an order that
+  /// costs over four times the last `factor`, makes it a `factor` (counted in
+  /// `BasisLuStats::refactor_fallbacks`).
   [[nodiscard]] Expected<> refactor(const CscView& b);
   [[nodiscard]] Expected<> refactor(const CscView& a,
                                     std::span<const Index> basic);
@@ -739,6 +740,7 @@ private:
   /// set by the factor
   double m_cancel_ {0.0};
   std::int64_t m_fwork_ {0};  ///< kernel elimination work of the factor
+  std::int64_t m_fwork_ref_ {0};  ///< m_fwork_ of the last fresh factor
   std::int64_t m_fwork_mk_ {0};  ///< its Markowitz search work
   /// work of the update in progress: the row eta's elimination, the
   /// U line edits and any compaction (update_ft, u_*_room)
