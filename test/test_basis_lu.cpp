@@ -2867,9 +2867,9 @@ TEST_CASE("BasisLu: stored zeros and values near the overflow")
 
 TEST_CASE("BasisLu: a small pivot alone in its row costs no accuracy")
 {
-  // column 0 = (p, 1, 1), row 0 has no other entry: for p above a
-  // hundredth of the threshold it is a pivot of the triangular phase, and
-  // B x = b is solved to rounding whatever the multipliers 1 / p
+  // column 0 = (p, 1, 1), row 0 has no other entry: for p above
+  // the threshold it is a pivot of the triangular phase, below it the
+  // kernel takes another, and B x = b is solved to rounding either way
   for (const double p :
        {
            0.5,
@@ -2912,7 +2912,7 @@ TEST_CASE("BasisLu: a small pivot alone in its row costs no accuracy")
                           .values = val,
                       })
                 .has_value());
-    CHECK((lu.stats().kernel_dim == 2) == (p > 1e-3));
+    CHECK((lu.stats().kernel_dim == 2) == (p >= 0.1));
     const std::vector<double> x0 {
         1.0,
         -2.0,

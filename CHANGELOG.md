@@ -27,9 +27,6 @@ follows [Semantic Versioning](https://semver.org/).
   logicals are pivoted and the matrix checked in the passes that gather
   it, later passes run over the active rows and columns only, and the
   kernel keeps one record per line in a numbering of its own.
-- `BasisLu`: a pivot alone in its row is tested against a hundredth of
-  `BasisLuOptions::pivot_threshold`: its multipliers add nothing to the
-  backward error of the factor.  Smaller kernels, up to 5 % less fill.
 - `BasisLu::refactor` becomes a `factor` (counted in
   `refactor_fallbacks`) when the old order costs more than four times
   the last one.
