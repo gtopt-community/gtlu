@@ -1525,13 +1525,12 @@ Status builtin_solve_sparse(const BuiltinSymbolic& s,
   out_count = 0;
   used_hyper = false;
   reach_nodes = 0;
-  if (f.nblocks > 0 || (s.block && !f.threshold)) {
-    if (transpose) {
-      builtin_solve_transpose_blocks(s, f, b);
-    } else {
-      builtin_solve_blocks(s, f, b);
-    }
-  } else if (f.hs_x.empty() || static_cast<Index>(nz.size()) > n / 8) {
+  if (f.nblocks > 0 || (s.block && !f.threshold) || f.hs_x.empty()
+      || static_cast<Index>(nz.size()) > n / 8)
+  {
+    // block factors (2x2 pairs, or the block path), a small matrix or a
+    // dense right-hand side: the solve of the factors held, whatever
+    // their kind
     if (transpose) {
       builtin_solve_transpose(&s, &f, b);
     } else {

@@ -7,6 +7,10 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `Numeric::solve_sparse` / `solve_sparse_transpose` on the factors of
+  the block path (`Options::block_size` / `block_partition`) read the
+  scalar factor's empty arrays (undefined behaviour, usually a crash):
+  they now run the block solve, as `solve` does.
 - `BasisLu::ftran` / `btran` (SparseVec and dense overloads) returned
   without solving, and without any sign, when the vector's size was not
   m: the caller got its right-hand side back as the "solution".  A
