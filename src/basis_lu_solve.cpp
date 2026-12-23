@@ -320,6 +320,17 @@ void BasisLu::zero_tiny(SparseVec& v) const noexcept
   }
 }
 
+void BasisLu::zero_tiny_over_pivot(SparseVec& v, bool by_slot) const noexcept
+{
+  for (Index t = 0; t < v.count; ++t) {
+    const Index i = v.index[t];
+    const double z = v.array[i];
+    if (tiny(z) && tiny_over(z, m_diag_[by_slot ? m_prow_[i] : i])) {
+      v.array[i] = 0.0;
+    }
+  }
+}
+
 void BasisLu::begin_hint(SolveHint hint) noexcept
 {
   m_hint_ = hint.expected_density;
@@ -440,7 +451,8 @@ void BasisLu::ftran_l(SparseVec& v)
       return {m_l_idx_.data() + b,
               static_cast<std::size_t>(m_l_start_[k + 1] - b)};
     };
-    zero_tiny(v);  // the search skips them: none may stay behind
+    // the search skips the zeros: no tiny value may stay behind
+    zero_tiny_over_pivot(v, /*by_slot=*/false);
     const Index start = basis_lu_reach(v,
                                        adj,
                                        limit,
@@ -450,7 +462,7 @@ void BasisLu::ftran_l(SparseVec& v)
                                        m_stack_pos_,
                                        m_topo_,
                                        m,
-                                       m_drop_);
+                                       0.0);
     if (start >= 0) {
       ++m_stats_.hyper_stages;
       m_stats_.hyper_reach += m - start;
@@ -458,7 +470,7 @@ void BasisLu::ftran_l(SparseVec& v)
         const Index r = m_topo_[t];
         const Index k = m_l_of_row_[r];
         const double xr = v.array[r];
-        if (tiny(xr)) {
+        if (tiny_over(xr, m_diag_[r])) {
           v.array[r] = 0.0;  // roundoff: no fill from it
           continue;
         }
@@ -487,7 +499,6 @@ void BasisLu::ftran_l(SparseVec& v)
   ++m_stats_.dense_stages;
   ++m_stats_.dense_by_stage[stage_l];
   m_stats_.sweep_work += nl;
-  const double tol = m_drop_;
   double* va = v.array.data();
   Index cnt = v.count;
   bool fits = cnt >= 0;
@@ -498,10 +509,11 @@ void BasisLu::ftran_l(SparseVec& v)
     }
     const Index r = l_prow[k];
     const double xr = va[r];
-    if (std::abs(xr) <= tol) {
-      if (!basis_lu_pos_zero(xr)) {
-        va[r] = 0.0;
-      }
+    if (basis_lu_pos_zero(xr)) {
+      continue;  // most pivots: no store, the cache line stays clean
+    }
+    if (tiny_over(xr, m_diag_[r])) {
+      va[r] = 0.0;
       continue;
     }
     const Index b = m_l_start_[k];
@@ -575,7 +587,8 @@ void BasisLu::ftran_u(SparseVec& v)
       return {m_uc_idx_.data() + m_uc_start_[s],
               static_cast<std::size_t>(m_uc_len_[s])};
     };
-    zero_tiny(v);  // the search skips them: none may stay behind
+    // the search skips the zeros: no tiny value may stay behind
+    zero_tiny_over_pivot(v, /*by_slot=*/false);
     const Index start = basis_lu_reach(v,
                                        adj,
                                        limit,
@@ -585,12 +598,11 @@ void BasisLu::ftran_u(SparseVec& v)
                                        m_stack_pos_,
                                        m_topo_,
                                        m,
-                                       m_drop_);
+                                       0.0);
     if (start >= 0) {
       ++m_stats_.hyper_stages;
       m_stats_.hyper_reach += m - start;
       Index c = 0;
-      const double tol = m_drop_;
       double* va = v.array.data();
       double* wa = w.array.data();
       Index* wi = w.index.data();
@@ -599,7 +611,7 @@ void BasisLu::ftran_u(SparseVec& v)
         const Index r = m_topo_[t];
         const double zr = va[r];
         va[r] = 0.0;
-        if (std::abs(zr) <= tol) {
+        if (tiny_over(zr, m_diag_[r])) {
           continue;
         }
         const Index s = m_pcol_[r];
@@ -654,7 +666,7 @@ void BasisLu::ftran_u_dense(SparseVec& v, SparseVec& w)
         continue;
       }
       const double zr = v.array[r];
-      if (tiny(zr)) {
+      if (tiny_over(zr, m_diag_[r])) {
         v.array[r] = 0.0;
         continue;
       }
@@ -682,7 +694,6 @@ void BasisLu::ftran_u_dense(SparseVec& v, SparseVec& w)
   // others (logicals, most of the triangular part) change nothing below
   // them, so their values are final at the end and one pass over the
   // index list (kept through the fill) finishes them
-  const double tol = m_drop_;
   double* va = v.array.data();
   double* wa = w.array.data();
   Index* wi = w.index.data();
@@ -704,7 +715,7 @@ void BasisLu::ftran_u_dense(SparseVec& v, SparseVec& w)
       continue;  // most pivots: no store, the cache line stays clean
     }
     va[r] = 0.0;
-    if (std::abs(zr) <= tol) {
+    if (tiny_over(zr, e.diag)) {
       continue;
     }
     const Index s = e.slot;
@@ -751,7 +762,7 @@ void BasisLu::ftran_u_dense(SparseVec& v, SparseVec& w)
       continue;  // done above or listed twice
     }
     va[r] = 0.0;
-    if (std::abs(zr) <= tol) {
+    if (tiny_over(zr, diag[r])) {
       continue;  // roundoff
     }
     const Index s = pcol[r];
@@ -772,7 +783,7 @@ void BasisLu::ftran_pf(SparseVec& v) noexcept
   for (Index t = 0; t < ne; ++t) {
     const Index s = m_eta_pivot_[t];
     const double xs0 = v.array[s];
-    if (tiny(xs0)) {
+    if (tiny_over(xs0, m_eta_alpha_[t])) {
       v.array[s] = 0.0;
       continue;
     }
@@ -979,7 +990,8 @@ void BasisLu::btran_u(SparseVec& v)
       return {m_ur_idx_.data() + m_ur_start_[r],
               static_cast<std::size_t>(m_ur_len_[r])};
     };
-    zero_tiny(v);  // the search skips them: none may stay behind
+    // the search skips the zeros: no tiny value may stay behind
+    zero_tiny_over_pivot(v, /*by_slot=*/true);
     const Index start = basis_lu_reach(v,
                                        adj,
                                        limit,
@@ -989,12 +1001,11 @@ void BasisLu::btran_u(SparseVec& v)
                                        m_stack_pos_,
                                        m_topo_,
                                        m,
-                                       m_drop_);
+                                       0.0);
     if (start >= 0) {
       ++m_stats_.hyper_stages;
       m_stats_.hyper_reach += m - start;
       Index c = 0;
-      const double tol = m_drop_;
       double* va = v.array.data();
       double* wa = w.array.data();
       Index* wi = w.index.data();
@@ -1003,10 +1014,10 @@ void BasisLu::btran_u(SparseVec& v)
         const Index s = m_topo_[t];
         const double cs = va[s];
         va[s] = 0.0;
-        if (std::abs(cs) <= tol) {
+        const Index r = m_prow_[s];
+        if (tiny_over(cs, m_diag_[r])) {
           continue;
         }
-        const Index r = m_prow_[s];
         const double wr = cs / m_diag_[r];
         wa[r] = wr;
         wi[c++] = r;
@@ -1062,7 +1073,7 @@ void BasisLu::btran_u_dense(SparseVec& v, SparseVec& w)
       }
       const Index s = m_pcol_[r];
       const double cs = v.array[s];
-      if (tiny(cs)) {
+      if (tiny_over(cs, m_diag_[r])) {
         v.array[s] = 0.0;
         continue;
       }
@@ -1087,7 +1098,6 @@ void BasisLu::btran_u_dense(SparseVec& v, SparseVec& w)
   }
   // only the pivots whose U row is not empty, first to last; the rest
   // at the end from the index list (as in ftran_u_dense)
-  const double tol = m_drop_;
   double* va = v.array.data();
   double* wa = w.array.data();
   Index* wi = w.index.data();
@@ -1115,7 +1125,7 @@ void BasisLu::btran_u_dense(SparseVec& v, SparseVec& w)
       continue;
     }
     va[s] = 0.0;
-    if (std::abs(cs) <= tol) {
+    if (tiny_over(cs, m_diag_[r])) {
       continue;
     }
     const double wr = cs / m_diag_[r];
@@ -1155,10 +1165,10 @@ void BasisLu::btran_u_dense(SparseVec& v, SparseVec& w)
       continue;
     }
     va[s] = 0.0;
-    if (std::abs(cs) <= tol) {
+    const Index r = m_prow_[s];
+    if (tiny_over(cs, m_diag_[r])) {
       continue;
     }
-    const Index r = m_prow_[s];
     wa[r] = cs / m_diag_[r];
     wi[c++] = r;
   }
@@ -1742,11 +1752,17 @@ UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
   }
   // 5. the spike is the new column of slot (row r is its diagonal)
   {
+    // an entry of U row i ends up divided by the pivot of that row
     const double tol = m_opts_.drop_tolerance;
+    const auto kept = [&](Index i, double a)
+    {
+      return i != r && a != 0.0
+          && (std::abs(a) > tol || std::abs(a) > tol * std::abs(m_diag_[i]));
+    };
     Index n = 0;
     for (Index t = 0; t < m_spike_.count; ++t) {
       const Index i = m_spike_.index[t];
-      n += (i != r && std::abs(scale * m_spike_.array[i]) > tol) ? 1 : 0;
+      n += kept(i, scale * m_spike_.array[i]) ? 1 : 0;
     }
     u_col_room(slot, n);
     m_u_nnz_ += n;
@@ -1754,7 +1770,7 @@ UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
     for (Index t = 0; t < m_spike_.count; ++t) {
       const Index i = m_spike_.index[t];
       const double a = scale * m_spike_.array[i];
-      if (i == r || !(std::abs(a) > tol)) {
+      if (!kept(i, a)) {
         continue;
       }
       m_uc_idx_[cb + m_uc_len_[slot]] = i;

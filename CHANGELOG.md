@@ -48,6 +48,11 @@ follows [Semantic Versioning](https://semver.org/).
   the refined solves, `ScaledNumeric` and the parallel kernel mark a workspace as ready only
   once all of it is there; `solve_sparse` runs the dense sweep when the
   graphs of its searches cannot be allocated, instead of terminating.
+- `BasisLu` dropped values below `drop_tolerance` before dividing them by
+  their pivot: with `diag(1, 1e-10)` and `b = (1, 9e-15)`, x_2 was 0
+  instead of 9e-5, and a basis in small units lost digits.  Values in
+  front of a division are now judged by the result they give; the
+  tolerance of the results stays absolute, and is documented as such.
 - `BasisLu::ftran` / `btran` (SparseVec and dense overloads) returned
   without solving, and without any sign, when the vector's size was not
   m: the caller got its right-hand side back as the "solution".  A

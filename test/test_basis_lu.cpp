@@ -2331,4 +2331,97 @@ TEST_CASE("BasisLu: another update method asked for between updates")  // NOLINT
   }
 }
 
+TEST_CASE("BasisLu: the drop tolerance judges z / d, not z")  // NOLINT
+{
+  // diag(1, 1e-10) with a coupling: x_1 = 9e-15 / 1e-10 is no zero
+  Basis b;
+  b.m = 3;
+  b.cols = {
+      {.rows = {0}, .vals = {1.0}},
+      {.rows = {1}, .vals = {1e-10}},
+      {.rows = {0, 2}, .vals = {0.5, 1.0}},
+  };
+  b.build();
+  for (const SolveMode mode :
+       {SolveMode::automatic, SolveMode::dense, SolveMode::hypersparse})
+  {
+    CAPTURE(static_cast<int>(mode));
+    BasisLu lu(BasisLuOptions {.solve_mode = mode});
+    REQUIRE(lu.factor(b.view()).has_value());
+    for (const bool transpose : {false, true}) {
+      CAPTURE(transpose);
+      SparseVec v(3);
+      v.push(0, 1.0);
+      v.push(1, 9e-15);
+      transpose ? lu.btran(v) : lu.ftran(v);
+      CHECK(v.array[1] == doctest::Approx(9e-5));
+      CHECK(consistent(v));
+      std::vector<double> d {1.0, 9e-15, 0.0};
+      transpose ? lu.btran(std::span<double>(d))
+                : lu.ftran(std::span<double>(d));
+      CHECK(d[1] == doctest::Approx(9e-5));
+      // a result at the tolerance is still dropped
+      v.clear();
+      v.push(0, 1.0);
+      v.push(1, 1e-25);
+      transpose ? lu.btran(v) : lu.ftran(v);
+      CHECK(v.array[1] == 0.0);
+      CHECK(consistent(v));
+    }
+  }
+}
+
+TEST_CASE("BasisLu: default drops on a basis in small units")  // NOLINT
+{
+  // B and b in units of 2^-40: x is that of the unscaled system, and the
+  // entries of the updated U are no smaller next to their pivots
+  const double scale = 0x1p-40;
+  for (const UpdateMethod method :
+       {UpdateMethod::forrest_tomlin, UpdateMethod::product_form})
+  {
+    CAPTURE(static_cast<int>(method));
+    auto b = random_basis(150, 0.3, 5, 37);
+    scale_basis(b,
+                std::vector<double>(ux(b.m), scale),
+                std::vector<double>(ux(b.m), 1.0));
+    BasisLu lu(BasisLuOptions {.update = method});
+    REQUIRE(lu.factor(b.view()).has_value());
+    std::mt19937 rng(15);  // NOLINT(bugprone-random-generator-seed)
+    std::uniform_real_distribution<double> mult(-1.0, 1.0);
+    SparseVec x(b.m);
+    for (Index p = 0; p < 30; ++p) {
+      // slot p: its column plus parts of two others
+      std::vector<double> xs(ux(b.m), 0.0);
+      xs[ux(p)] = 2.0;
+      xs[ux(p + 40)] = mult(rng);
+      xs[ux(p + 80)] = mult(rng);
+      std::vector<double> aq;
+      b.mul(xs, aq);
+      load(x, aq);
+      lu.ftran(x, /*save_spike=*/true);
+      REQUIRE(lu.update(x, p) == UpdateStatus::ok);
+      Col c;
+      for (Index i = 0; i < b.m; ++i) {
+        if (aq[ux(i)] != 0.0) {
+          c.rows.push_back(i);
+          c.vals.push_back(aq[ux(i)]);
+        }
+      }
+      b.cols[ux(p)] = std::move(c);
+      b.build();
+    }
+    for (Index k = 0; k < 6; ++k) {
+      auto rhs = random_dense(b.m, 5, rng);
+      for (double& a : rhs) {
+        a *= scale;
+      }
+      SparseVec v(b.m);
+      load(v, rhs);
+      lu.ftran(v);
+      CHECK(resid(b, dense_of(v), rhs) <= 1e-12);
+    }
+    CHECK(check_solves(lu, b, 4, rng) <= 1e-12);
+  }
+}
+
 }  // namespace basis_lu_test

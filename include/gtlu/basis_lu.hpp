@@ -220,8 +220,13 @@ struct BasisLuOptions
   /// `refactor_needed` also when the update file (R etas / PF etas)
   /// holds more than `update_fill_limit` · nnz(L + U) entries.
   double update_fill_limit {1.0};
-  /// Solve results with |v| <= drop_tolerance are dropped (0: only exact
-  /// zeros).
+  /// Solve results with |x_i| <= drop_tolerance are dropped (0: only
+  /// exact zeros).  Absolute, in the units of the result: the zero
+  /// tolerance of a simplex code.  A basis or right-hand side whose
+  /// results are that small by its units needs a smaller one.  Inside
+  /// the solves a value z still to be divided by its pivot d is judged
+  /// by the result it gives, z / d, and an entry of an updated U row by
+  /// the pivot of that row.
   double drop_tolerance {1e-14};
   /// Cancellation test of the solves: an update x_i <- x_i - a · t whose
   /// result has |x_i| <= c · eps · |x_i before| (c = roundoff_drop, eps
@@ -535,11 +540,20 @@ private:
   /// A value at the roundoff level: dropped inside the solves, so that it
   /// spreads no fill (the drop tolerance of the results).
   void zero_tiny(SparseVec& v) const noexcept;
+  /// The same for values still to be divided by the pivots: v by row
+  /// (`by_slot` false: FTRAN) or by slot (BTRAN).
+  void zero_tiny_over_pivot(SparseVec& v, bool by_slot) const noexcept;
   void finish_list(SparseVec& v, Index cnt, bool fits) noexcept;
   [[nodiscard]] std::int64_t search_budget(Index dense_len) const noexcept;
   [[nodiscard]] bool tiny(double x) const noexcept
   {
     return std::abs(x) <= m_drop_;
+  }
+  /// The same for a value still to be divided by the pivot d: small
+  /// itself, and so is z / d.
+  [[nodiscard]] bool tiny_over(double z, double d) const noexcept
+  {
+    return tiny(z) && std::abs(z) <= m_drop_ * std::abs(d);
   }
   void ftran_l(SparseVec& v);
   void ftran_r(SparseVec& v) noexcept;
