@@ -264,7 +264,17 @@ TEST_CASE("node schedule: the numbers of the row kernels")
                        network(buses, buses / 3, 4, 7U));
   }
   cases.emplace_back("network without devices", network(120, 60, 0, 3U));
-  cases.emplace_back("windows", network(4000, 900, 5, 5U));
+  // long enough for several windows of the schedule (40000 entries each)
+  const auto wide = network(9000, 40, 5, 5U);
+  {
+    auto sym = analyze(Backend::builtin, wide.pattern, {});
+    REQUIRE(sym.has_value());
+    const auto* own = detail::builtin_symbolic(**sym);
+    REQUIRE(own != nullptr);
+    REQUIRE(own->has_nodes);
+    CHECK(own->nodes.l_size + own->nodes.u_size > 120000U);
+  }
+  cases.emplace_back("windows", wide);
   for (const Index n : {1, 2, 5, 64, 150}) {
     cases.emplace_back("random " + std::to_string(n), random_system(n, 2, 11U));
     cases.emplace_back("diagonal " + std::to_string(n),
