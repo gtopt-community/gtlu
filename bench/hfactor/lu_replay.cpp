@@ -7,6 +7,7 @@
  *   lu_replay --mat A.mat --ops W.ops [--side both|hf|gtlu] [--reps N]
  *             [--cadence own|recorded] [--check K] [--json FILE]
  *             [--name S] [--class S] [--tick-scale 8] [--hint 0|1|2]
+ *             [--update-limit 5000]
  *
  * The recording holds every INVERT, FTRAN, BTRAN and UPDATE of a window
  * of a real simplex run with its right-hand side; right-hand sides are
@@ -28,13 +29,6 @@
  * solve against the basis formed from the recording.
  */
 
-#include <linux/perf_event.h>
-#include <malloc.h>
-#include <sys/mman.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#include <x86intrin.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -44,16 +38,23 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <gtlu/basis_lu.hpp>
 #include <iterator>
 #include <map>
 #include <memory>
-#include <nlohmann/json.hpp>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <gtlu/basis_lu.hpp>
+#include <linux/perf_event.h>
+#include <malloc.h>
+#include <nlohmann/json.hpp>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <x86intrin.h>
 
 #include "util/HFactor.h"
 #include "util/HVector.h"
@@ -160,8 +161,13 @@ enum Phase : std::uint8_t
   ph_count,
 };
 constexpr std::array<const char*, ph_count> k_phase {
-    "factor", "ftran_aq", "ftran_dse", "ftran_other",
-    "btran_ep", "btran_other", "update",
+    "factor",
+    "ftran_aq",
+    "ftran_dse",
+    "ftran_other",
+    "btran_ep",
+    "btran_other",
+    "update",
 };
 
 struct Totals
@@ -339,11 +345,11 @@ Phase phase_of(const Op& op)
 struct HfSide
 {
   static constexpr bool is_gtlu = false;
-  HfSide(const Matrix& a, std::vector<int>& basis, double, int)
+  HfSide(const Matrix& a, std::vector<int>& basis, double, int, int)
       : m_a(a)
   {
-    f.setup(a.n, a.m, a.start.data(), a.index.data(), a.value.data(),
-            basis.data());
+    f.setup(
+        a.n, a.m, a.start.data(), a.index.data(), a.value.data(), basis.data());
     for (auto& x : v) {
       x.setup(a.m);
     }
@@ -411,7 +417,11 @@ struct HfSide
 struct GtSide
 {
   static constexpr bool is_gtlu = true;
-  GtSide(const Matrix& a, std::vector<int>& basis, double scale, int hint)
+  GtSide(const Matrix& a,
+         std::vector<int>& basis,
+         double scale,
+         int hint,
+         int update_limit)
       : m_a(a)
       , m_basis(basis)
       , m_scale(scale)
@@ -420,7 +430,7 @@ struct GtSide
     gtlu::BasisLuOptions o;
     o.replace_singular = false;
     o.update = gtlu::UpdateMethod::forrest_tomlin;
-    o.update_limit = 2000;
+    o.update_limit = update_limit;
     o.update_fill_limit = 5.0;
     o.drop_tolerance = k_tiny;
     lu.set_options(o);
@@ -467,7 +477,9 @@ struct GtSide
     } else {
       lu.ftran(x, op.pack != 0, h);
     }
-    if (x.count < 0) {
+    // a dense BTRAN result is listed in row order, for the PRICE that
+    // follows it (HFactor lists every dense result so)
+    if (x.count < 0 || (op.type == 'T' && x.count > 0.1 * x.size)) {
       x.rebuild_index();
     }
     if (op.pack != 0) {
@@ -536,10 +548,15 @@ struct GtSide
 // ----------------------------------------------------------------- replay
 
 /// Normwise backward error |Bx - b| / (max|b| + max (|B| |x|)), inf norm.
-double backward_error(const Matrix& a, const std::vector<int>& basis,
-                      const Op& op, const int* id, const double* val,
-                      const int* slot, const double* x,
-                      std::vector<double>& r, std::vector<double>& s)
+double backward_error(const Matrix& a,
+                      const std::vector<int>& basis,
+                      const Op& op,
+                      const int* id,
+                      const double* val,
+                      const int* slot,
+                      const double* x,
+                      std::vector<double>& r,
+                      std::vector<double>& s)
 {
   std::ranges::fill(r, 0.0);
   std::ranges::fill(s, 0.0);
@@ -563,7 +580,8 @@ double backward_error(const Matrix& a, const std::vector<int>& basis,
       each(c - a.n, 1.0);
     } else {
       for (int k = a.start[static_cast<std::size_t>(c)];
-           k < a.start[static_cast<std::size_t>(c) + 1]; ++k)
+           k < a.start[static_cast<std::size_t>(c) + 1];
+           ++k)
       {
         each(a.index[static_cast<std::size_t>(k)],
              a.value[static_cast<std::size_t>(k)]);
@@ -589,14 +607,21 @@ double heap_bytes()
 }
 
 template<class Side>
-Totals replay(const Matrix& a, const Recording& rec, const Probe& probe,
-              bool own, double scale, int hint, int check, double tsc_hz)
+Totals replay(const Matrix& a,
+              const Recording& rec,
+              const Probe& probe,
+              bool own,
+              double scale,
+              int hint,
+              int update_limit,
+              int check,
+              double tsc_hz)
 {
   Totals t;
   std::vector<int> basis = rec.basis;
   std::vector<int> slot(static_cast<std::size_t>(a.n + a.m), -1);
   const double heap0 = heap_bytes();
-  Side side(a, basis, scale, hint);
+  Side side(a, basis, scale, hint, update_limit);
   int since = 0;
   double solve_ticks = 0.0;
   double build_ticks = 0.0;
@@ -705,8 +730,8 @@ Totals replay(const Matrix& a, const Recording& rec, const Probe& probe,
       solve_ticks += side.ticks(op);
     }
     if (check > 0 && ++n_solve % check == 0) {
-      const double e = backward_error(a, basis, op, id, val, sl,
-                                      side.result(op), r, s);
+      const double e =
+          backward_error(a, basis, op, id, val, sl, side.result(op), r, s);
       t.err_max = std::max(t.err_max, e);
       t.err_log_sum += std::log10(std::max(e, 1e-20));
       ++t.err_n;
@@ -734,13 +759,12 @@ double median(std::vector<double> v)
 {
   std::ranges::sort(v);
   const std::size_t n = v.size();
-  return n == 0 ? 0.0
+  return n == 0    ? 0.0
       : n % 2 == 1 ? v[n / 2]
                    : 0.5 * (v[(n / 2) - 1] + v[n / 2]);
 }
 
-Json report(const std::vector<Totals>& runs, const Totals* chk,
-            const Matrix& a)
+Json report(const std::vector<Totals>& runs, const Totals* chk, const Matrix& a)
 {
   Json j;
   const Totals& t = runs.front();
@@ -795,10 +819,18 @@ Json report(const std::vector<Totals>& runs, const Totals* chk,
 int run(int argc, char** argv)
 {
   std::map<std::string, std::string> opt {
-      {"--side", "both"}, {"--reps", "3"}, {"--cadence", "own"},
-      {"--check", "0"}, {"--tick-scale", "8"}, {"--hint", "0"},
-      {"--name", ""}, {"--class", ""}, {"--json", ""},
-      {"--mat", ""}, {"--ops", ""},
+      {"--side", "both"},
+      {"--reps", "3"},
+      {"--cadence", "own"},
+      {"--check", "0"},
+      {"--tick-scale", "8"},
+      {"--hint", "0"},
+      {"--update-limit", "5000"},
+      {"--name", ""},
+      {"--class", ""},
+      {"--json", ""},
+      {"--mat", ""},
+      {"--ops", ""},
   };
   for (int k = 1; k + 1 < argc; k += 2) {
     const auto it = opt.find(argv[k]);
@@ -814,6 +846,7 @@ int run(int argc, char** argv)
   const bool own = opt["--cadence"] == "own";
   const double scale = std::stod(opt["--tick-scale"]);
   const int hint = std::stoi(opt["--hint"]);
+  const int update_limit = std::stoi(opt["--update-limit"]);
   const bool hf = opt["--side"] != "gtlu";
   const bool gt = opt["--side"] != "hf";
   const Probe probe;
@@ -821,9 +854,13 @@ int run(int argc, char** argv)
   std::vector<Totals> th;
   std::vector<Totals> tg;
   const auto go_h = [&](int c)
-  { return replay<HfSide>(a, rec, probe, own, scale, hint, c, hz); };
+  {
+    return replay<HfSide>(a, rec, probe, own, scale, hint, update_limit, c, hz);
+  };
   const auto go_g = [&](int c)
-  { return replay<GtSide>(a, rec, probe, own, scale, hint, c, hz); };
+  {
+    return replay<GtSide>(a, rec, probe, own, scale, hint, update_limit, c, hz);
+  };
   for (int k = 0; k < reps; ++k) {  // interleaved, order swapped
     for (int s = 0; s < 2; ++s) {
       if ((s + k) % 2 == 0 && hf) {

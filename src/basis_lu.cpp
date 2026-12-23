@@ -334,7 +334,7 @@ Expected<> BasisLu::gather(const CscView& a,
   basis_lu_size(m_rcount_, m);
   basis_lu_ensure(m_queue_, m + 1, m_opts_.storage_headroom);
   basis_lu_ensure(m_slots_, m + 1, m_opts_.storage_headroom);
-  m_order_.reserve(m + m_opts_.update_limit + 1);
+  m_order_.reserve(m + std::min(m_opts_.update_limit, m) + 1);
   m_order_.resize(m);  // shrinks without writing; the pivots fill it
 
   std::uint8_t* const row_done = m_row_done_.data();
@@ -1649,6 +1649,13 @@ Expected<> BasisLu::refactor_in_order(const CscView& a,
 
 void BasisLu::finish_factor()
 {
+  // Once per factor: the recorded rows of L and slots of U are rewritten
+  // below as pivot positions, in place, and a second pass would take
+  // positions for rows and slots.  `gather`, where every factor starts,
+  // clears the flag.
+  if (m_factored_) {
+    return;
+  }
   const Index m = m_m_;
   // close the last L column
   if (m_np_ > 0) {

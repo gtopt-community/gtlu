@@ -141,6 +141,8 @@ def main():
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--check", type=int, default=0)
     ap.add_argument("--cadence", default="own", choices=("own", "recorded"))
+    ap.add_argument("--update-limit", default="5000", help="of BasisLu")
+    ap.add_argument("--tick-scale", default="8")
     ap.add_argument("--core", default="", help="taskset core list")
     ap.add_argument("--build-only", action="store_true")
     ap.add_argument("--no-build", action="store_true")
@@ -169,6 +171,8 @@ def main():
             *("--name", c["name"], "--class", c["class"]),
             *("--reps", str(args.reps), "--check", str(args.check)),
             *("--cadence", args.cadence, "--json", str(dest)),
+            *("--update-limit", args.update_limit),
+            *("--tick-scale", args.tick_scale),
             *args.replay_args,
         ]
         if args.core:

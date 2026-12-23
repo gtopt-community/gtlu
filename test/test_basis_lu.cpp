@@ -20,6 +20,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,16 @@ using namespace gtlu;
 
 namespace basis_lu_test
 {
+
+// The private last step of a factorisation, for the test that repeats it:
+// an explicit instantiation may name a private member.
+template<auto Member>
+struct FinishAccess
+{
+  friend void finish_again(BasisLu& lu) { (lu.*Member)(); }
+};
+void finish_again(BasisLu& lu);
+template struct FinishAccess<&BasisLu::finish_factor>;
 
 namespace
 {
@@ -2952,6 +2963,39 @@ TEST_CASE("BasisLu: refactor on the order of another basis")
     CHECK(check_solves(lu, second, 6, rng) <= 1e4 * k_eps);
   }
   CHECK(fallbacks > 0);
+}
+
+TEST_CASE("BasisLu: finishing a factor twice changes nothing")
+{
+  // the step rewrites the recorded rows and slots as pivot positions, in
+  // place: a second pass would read positions as rows and slots
+  const auto basis = random_basis(400, 0.3, 5, 29);
+  const auto solves = [&](BasisLu& lu)
+  {
+    std::vector<double> x(ux(basis.m));
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      x[i] = 1.0 + static_cast<double>(i % 7);
+    }
+    std::vector<double> y = x;
+    lu.ftran(std::span<double>(x));
+    lu.btran(std::span<double>(y));
+    x.insert(x.end(), y.begin(), y.end());
+    return x;
+  };
+  BasisLu lu;
+  REQUIRE(lu.factor(basis.view()).has_value());
+  const auto once = solves(lu);
+  finish_again(lu);
+  CHECK(lu.factored());
+  CHECK(solves(lu) == once);
+
+  REQUIRE(lu.refactor(basis.view()).has_value());
+  const auto again = solves(lu);
+  finish_again(lu);
+  CHECK(solves(lu) == again);
+  // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
+  std::mt19937 rng(29);
+  CHECK(check_solves(lu, basis, 6, rng) <= 1e4 * k_eps);
 }
 
 }  // namespace basis_lu_test
