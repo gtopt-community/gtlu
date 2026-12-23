@@ -33,12 +33,15 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <format>
 #include <limits>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 #include <gtlu/basis_lu.hpp>
@@ -84,6 +87,16 @@ void basis_lu_room(IndexVector<T>& v, Index n, double headroom)
     v.resize(size);
   }
 }
+
+/// A pivot alone in its row is tested against this times the pivot
+/// threshold.  Its step is no elimination: the row of U is the diagonal,
+/// no other column changes, and |L| |U| in its column is the column
+/// itself, so that no multiplier, however large, adds to the backward
+/// error of the factors.  Only updates, which can give the row of U new
+/// entries, are a reason to bound the multipliers at all (at 1000 for the
+/// default threshold).  Fewer rows then wait for the kernel, which gets
+/// up to a fifth smaller on LP bases.
+constexpr double k_row_singleton_slack = 1e-2;
 
 /// `v` sized to exactly n, content left as is (new elements zero): for
 /// arrays whose every element the factor writes before it reads one.
@@ -206,131 +219,334 @@ std::string_view update_status_name(UpdateStatus s) noexcept
 namespace
 {
 
-[[nodiscard]] std::unexpected<Error> basis_lu_malformed()
+[[nodiscard]] constexpr std::size_t basis_lu_ux(Index i) noexcept
 {
-  return std::unexpected(Error {
-      .status = Status::invalid,
-      .message = "BasisLu: malformed matrix (col_ptr not monotone or a "
-                 "row index outside [0, m))",
-  });
+  return static_cast<std::size_t>(i);
 }
 
-[[nodiscard]] std::unexpected<Error> basis_lu_not_finite(Index row, Index slot)
+[[nodiscard]] bool basis_lu_all_finite(std::span<const double> v) noexcept
 {
-  return std::unexpected(Error {
-      .status = Status::invalid_value,
-      .col = MaybeIdx<LuColTag> {LuCol {slot}},
-      .message =
-          std::format("BasisLu: NaN or Inf in B (row {}, slot {})", row, slot),
-  });
-}
-
-[[nodiscard]] std::unexpected<Error> basis_lu_duplicate(Index row, Index slot)
-{
-  return std::unexpected(Error {
-      .status = Status::invalid,
-      .col = MaybeIdx<LuColTag> {LuCol {slot}},
-      .message = std::format(
-          "BasisLu: malformed matrix (row {} twice in slot {})", row, slot),
-  });
+  return std::ranges::all_of(v, [](double x) { return std::isfinite(x); });
 }
 
 }  // namespace
 
-Expected<> BasisLu::gather(const CscView& a,
+/// The first fault of the basis in slot order, malformed columns before
+/// values: the slow path behind the flags `gather` keeps.
+Error BasisLu::basis_fault(const CscView& a,
                            std::span<const Index> basic,
                            bool square)
 {
   const Index m = square ? a.n_cols : static_cast<Index>(basic.size());
-  // A malformed matrix (col_ptr not monotone, a row outside [0, m)) is
-  // refused before anything is written: the row counts and the storage
-  // below are sized from it.  O(nnz(B)), the gather's own cost.
   const auto entries = std::min(a.row_idx.size(), a.values.size());
-  Index nnz = 0;
+  const auto malformed = [](std::string what)
+  {
+    return Error {
+        .status = Status::invalid,
+        .message = "BasisLu: malformed matrix (" + std::move(what) + ")",
+    };
+  };
+  const auto column = [&](Index j)
+  { return square ? j : basic[static_cast<std::size_t>(j)]; };
   for (Index j = 0; j < m; ++j) {
-    const Index col = square ? j : basic[static_cast<std::size_t>(j)];
-    if (col < a.n_cols) {
-      const Index b = a.col_ptr[static_cast<std::size_t>(col)];
-      const Index e = a.col_ptr[static_cast<std::size_t>(col) + 1];
-      if (b < 0 || e < b || std::cmp_greater(e, entries)) {
-        m_factored_ = false;
-        return basis_lu_malformed();
-      }
-      for (Index p = b; p < e; ++p) {
-        const Index r = a.row_idx[static_cast<std::size_t>(p)];
-        if (r < 0 || r >= m) {
-          m_factored_ = false;
-          return basis_lu_malformed();
-        }
-      }
-      nnz += e - b;
-    } else {
+    const Index col = column(j);
+    if (col >= a.n_cols) {
       if (col - a.n_cols >= m) {
-        m_factored_ = false;
-        return basis_lu_malformed();
+        return malformed("a logical past the rows");
       }
-      nnz += 1;
+      continue;
+    }
+    const Index b = a.col_ptr[static_cast<std::size_t>(col)];
+    const Index e = a.col_ptr[static_cast<std::size_t>(col) + 1];
+    bool ok = b >= 0 && e >= b && !std::cmp_greater(e, entries);
+    for (Index p = b; ok && p < e; ++p) {
+      const Index r = a.row_idx[static_cast<std::size_t>(p)];
+      ok = r >= 0 && r < m;
+    }
+    if (!ok) {
+      return malformed("col_ptr not monotone or a row index outside [0, m)");
     }
   }
-  m_m_ = m;
-  basis_lu_size(m_b_start_, m + 1);
-  basis_lu_ensure(m_b_idx_, nnz, m_opts_.storage_headroom);
-  basis_lu_ensure(m_b_val_, nnz, m_opts_.storage_headroom);
-  // row counts for B by rows (factor_gathered), in the same pass, at
-  // the row's own index (factor_gathered fills each row from its end)
-  basis_lu_assign(m_br_start_, m + 1, Index {0});
-  // the last column that listed each row: a row twice in one column would
-  // give the factors of no matrix
   basis_lu_assign(m_mark_, m, Index {-1});
-  Index* const mark = m_mark_.data();
-  Index q = 0;
-  double bmax = 0.0;
   for (Index j = 0; j < m; ++j) {
-    m_b_start_[j] = q;
+    const Index col = column(j);
+    if (col >= a.n_cols) {
+      continue;
+    }
+    const Index e = a.col_ptr[static_cast<std::size_t>(col) + 1];
+    for (Index p = a.col_ptr[static_cast<std::size_t>(col)]; p < e; ++p) {
+      const Index r = a.row_idx[static_cast<std::size_t>(p)];
+      const double v = a.values[static_cast<std::size_t>(p)];
+      if (!std::isfinite(v)) {
+        return Error {
+            .status = Status::invalid_value,
+            .col = MaybeIdx<LuColTag> {LuCol {j}},
+            .message =
+                std::format("BasisLu: NaN or Inf in B (row {}, slot {})", r, j),
+        };
+      }
+      if (v == 0.0) {
+        continue;
+      }
+      if (m_mark_[r] == j) {
+        return Error {
+            .status = Status::invalid,
+            .col = MaybeIdx<LuColTag> {LuCol {j}},
+            .message = std::format(
+                "BasisLu: malformed matrix (row {} twice in slot {})", r, j),
+        };
+      }
+      m_mark_[r] = j;
+    }
+  }
+  return malformed("inconsistent");
+}
+
+/// Reads B, by column (m_b_*, m_uc_len_ entries from m_b_start_ on) and
+/// by row.  With `split`, a logical is a pivot from the start: its row is
+/// a row of U as it stands, so the rows of the logicals are written where
+/// U keeps them, in pivot order, and no entry is stored for the logical;
+/// a second logical of the same row stays a column, for the kernel to
+/// refuse.  The other rows wait behind the room that the U rows of the
+/// column singletons can take.
+Expected<> BasisLu::gather(const CscView& a,
+                           std::span<const Index> basic,
+                           bool square,
+                           bool split)
+{
+  const Index m = square ? a.n_cols : static_cast<Index>(basic.size());
+  m_factored_ = false;
+  const auto fail = [&] -> Expected<>
+  { return std::unexpected(basis_fault(a, basic, square)); };
+  m_m_ = m;
+  // m + 1: position m takes the writes of the slots that are no logical
+  basis_lu_assign(m_row_done_, m + 1, std::uint8_t {0});
+  basis_lu_size(m_col_done_, m);
+  basis_lu_size(m_pcol_, m + 1);
+  basis_lu_size(m_prow_, m);
+  basis_lu_size(m_diag_, m);
+  basis_lu_size(m_pos_, m);
+  basis_lu_size(m_ccount_, m);
+  basis_lu_size(m_b_start_, m + 1);
+  basis_lu_assign(m_uc_len_, m, Index {0});
+  basis_lu_size(m_ur_start_, m);
+  basis_lu_assign(m_ur_len_, m, Index {0});
+  basis_lu_size(m_rcount_, m);
+  basis_lu_ensure(m_queue_, m + 1, m_opts_.storage_headroom);
+  basis_lu_ensure(m_slots_, m + 1, m_opts_.storage_headroom);
+  m_order_.reserve(m + m_opts_.update_limit + 1);
+  m_order_.resize(m);  // shrinks without writing; the pivots fill it
+
+  std::uint8_t* const row_done = m_row_done_.data();
+  std::uint8_t* const col_done = m_col_done_.data();
+  Index* const pcol = m_pcol_.data();
+  Index* const prow = m_prow_.data();
+  Index* const slots = m_slots_.data();
+  Index* const b_start = m_b_start_.data();
+  // 1. the logicals, and the list of the other slots
+  Index ns = 0;
+  if (square || !split) {
+    for (Index j = 0; j < m; ++j) {
+      slots[j] = j;
+      col_done[j] = 0;
+    }
+    ns = m;
+  } else {
+    const Index n_cols = a.n_cols;
+    for (Index j = 0; j < m; ++j) {
+      const Index i = basic[static_cast<std::size_t>(j)] - n_cols;
+      const Index at = i >= 0 ? i : m;
+      const auto fresh =
+          static_cast<std::uint8_t>(i >= 0 && row_done[at] == 0 ? 1 : 0);
+      row_done[at] |= fresh;
+      pcol[at] = fresh != 0 ? j : pcol[at];
+      prow[j] = i;
+      col_done[j] = fresh;
+      slots[ns] = j;
+      ns += 1 - fresh;
+    }
+  }
+  m_n_slots_ = ns;
+  // 2. the other columns, by column
+  const auto entries = std::min(a.row_idx.size(), a.values.size());
+  const Index* const a_ptr = a.col_ptr.data();
+  const Index* const a_idx = a.row_idx.data();
+  const double* const a_val = a.values.data();
+  Index* const ur_len = m_ur_len_.data();
+  Index* const uc_len = m_uc_len_.data();
+  Index* const ccount = m_ccount_.data();
+  Index* const queue = m_queue_.data();
+  Index* idx = m_b_idx_.data();
+  double* val = m_b_val_.data();
+  Index room = std::min(m_b_idx_.size(), m_b_val_.size());
+  Index q = 0;
+  Index qn = 0;
+  double bmax = ns < m ? 1.0 : 0.0;
+  // a NaN or Inf anywhere ends up in the sum (which can also overflow by
+  // itself: then the values are looked at one by one)
+  double asum = 0.0;
+  constexpr Index ahead = 8;
+  for (Index t = 0; t < ns; ++t) {
+    const Index j = slots[t];
     const Index col = square ? j : basic[static_cast<std::size_t>(j)];
+    const Index b = col < a.n_cols ? a_ptr[col] : 0;
+    const Index e = col < a.n_cols ? a_ptr[col + 1] : 1;
+    if (b < 0 || e < b
+        || (col < a.n_cols ? std::cmp_greater(e, entries)
+                           : col - a.n_cols >= m))
+    {
+      return fail();
+    }
+    if (!square && t + (2 * ahead) < ns) {
+      const Index c2 = basic[static_cast<std::size_t>(slots[t + (2 * ahead)])];
+      __builtin_prefetch(a_ptr + std::min(c2, a.n_cols));
+      const Index c1 = basic[static_cast<std::size_t>(slots[t + ahead])];
+      const Index p1 = a_ptr[std::min(c1, a.n_cols)];
+      __builtin_prefetch(a_idx + p1);
+      __builtin_prefetch(a_val + p1);
+    }
+    if (e - b > room - q) {
+      if (e - b > std::numeric_limits<Index>::max() - q) {
+        return fail();
+      }
+      basis_lu_ensure(m_b_idx_, q + (e - b), m_opts_.storage_headroom);
+      basis_lu_ensure(m_b_val_, q + (e - b), m_opts_.storage_headroom);
+      idx = m_b_idx_.data();
+      val = m_b_val_.data();
+      room = std::min(m_b_idx_.size(), m_b_val_.size());
+    }
+    const Index q0 = q;
+    Index act = 0;
     if (col < a.n_cols) {
-      const auto b =
-          static_cast<std::size_t>(a.col_ptr[static_cast<std::size_t>(col)]);
-      const auto e = static_cast<std::size_t>(
-          a.col_ptr[static_cast<std::size_t>(col) + 1]);
-      for (auto p = b; p < e; ++p) {
-        const double v = a.values[p];
-        if (v != 0.0) {
-          // false for a NaN too, so the finite values pay nothing
-          if (const double av = std::abs(v); !(av <= bmax)) {
-            if (!(av <= std::numeric_limits<double>::max())) {
-              m_factored_ = false;
-              return basis_lu_not_finite(a.row_idx[p], j);
-            }
-            bmax = av;
+      double amin = 1.0;
+      for (Index p = b; p < e; ++p) {
+        const Index r = a_idx[p];
+        if (static_cast<std::uint32_t>(r) >= static_cast<std::uint32_t>(m)) {
+          return fail();
+        }
+        const double v = a_val[p];
+        const double av = std::abs(v);
+        idx[q] = r;
+        val[q++] = v;
+        ++ur_len[r];
+        act += 1 - row_done[r];
+        amin = av < amin ? av : amin;
+        bmax = av > bmax ? av : bmax;
+        asum += av;
+      }
+      if (amin == 0.0) {  // stored zeros: out again
+        q = q0;
+        for (Index p = b; p < e; ++p) {
+          const Index r = a_idx[p];
+          if (a_val[p] != 0.0) {
+            idx[q] = r;
+            val[q++] = a_val[p];
+          } else {
+            --ur_len[r];
+            act -= 1 - row_done[r];
           }
-          const Index r = a.row_idx[p];
-          if (mark[r] == j) {
-            m_factored_ = false;
-            return basis_lu_duplicate(r, j);
-          }
-          mark[r] = j;
-          m_b_idx_[q] = r;
-          m_b_val_[q] = v;
-          ++m_br_start_[r];
-          ++q;
         }
       }
     } else {
-      m_b_idx_[q] = col - a.n_cols;
-      m_b_val_[q] = 1.0;
-      ++m_br_start_[col - a.n_cols];
+      const Index r = col - a.n_cols;
+      idx[q] = r;
+      val[q++] = 1.0;
+      ++ur_len[r];
+      act = 1 - row_done[r];
       bmax = std::max(bmax, 1.0);
-      ++q;
+    }
+    b_start[j] = q0;
+    uc_len[j] = q - q0;
+    ccount[j] = act;
+    queue[qn] = j;
+    qn += act == 1 ? 1 : 0;
+  }
+  if (!std::isfinite(asum) && !basis_lu_all_finite({val, basis_lu_ux(q)})) {
+    return fail();
+  }
+  m_queue_n_ = qn;
+  m_b_start_[m] = q + (m - ns);  // entries of B
+  m_b_max_ = bmax;
+  // 3. room for the rows (see above), their ends, and the pivots of the
+  // logicals, by row
+  if (q > (std::numeric_limits<Index>::max() / 2) - m - 1) {
+    throw std::length_error("BasisLu: more than 2^30 entries");
+  }
+  basis_lu_ensure(m_ur_idx_, (2 * q) + m + 1, m_opts_.storage_headroom);
+  basis_lu_ensure(m_ur_val_, (2 * q) + m + 1, m_opts_.storage_headroom);
+  Index* const ur_start = m_ur_start_.data();
+  Index* const ur_end = m_rcount_.data();
+  Index* const ur_idx = m_ur_idx_.data();
+  double* const ur_val = m_ur_val_.data();
+  Index* const order = m_order_.data();
+  Index* const pos = m_pos_.data();
+  double* const diag = m_diag_.data();
+  Index np = 0;
+  std::array<Index, 2> end {q, 0};
+  for (Index i = 0; i < m; ++i) {
+    const std::uint8_t done = row_done[i];
+    end[done] += ur_len[i];
+    ur_start[i] = end[done];
+    ur_end[i] = end[done];
+    order[np] = i;
+    pos[i] = np;
+    diag[i] = 1.0;
+    np += done;
+  }
+  m_ur_end_ = end[1];
+  m_np_ = np;
+  m_dmin_ = 1.0;
+  m_dmax_ = 1.0;
+  // 4. by row, each row from its end, the slots in decreasing order: a
+  // row twice in one column finds the slot next to its place
+  bool twice = false;
+  for (Index t = ns - 1; t >= 0; --t) {
+    const Index j = slots[t];
+    const Index b = b_start[j];
+    for (Index p = b + uc_len[j] - 1; p >= b; --p) {
+      const Index r = idx[p];
+      const Index at = --ur_start[r];
+      if (ur_idx[at + 1] == j) {  // or the first slot of the next row
+        twice |= at + 1 < ur_end[r];
+      }
+      ur_idx[at] = j;
+      ur_val[at] = val[p];
     }
   }
-  m_b_start_[m] = q;
-  m_b_max_ = bmax;
-  m_br_ready_ = false;  // m_br_start_ holds the row counts
+  if (twice) {
+    return fail();
+  }
   return {};
 }
 
 // ------------------------------------------------------------------ factor
+
+namespace
+{
+
+[[nodiscard]] std::unexpected<Error> basis_lu_bad_index(Index v, Index limit)
+{
+  return std::unexpected(Error {
+      .status = Status::invalid,
+      .message = std::format(
+          "BasisLu::factor: basic index {} out of [0, {})", v, limit),
+  });
+}
+
+/// Every basic index in [0, limit), without a branch per entry.
+[[nodiscard]] bool basis_lu_in_range(std::span<const Index> basic,
+                                     Index limit) noexcept
+{
+  std::uint32_t bad = 0;
+  for (const Index v : basic) {
+    bad |= static_cast<std::uint32_t>(v) >= static_cast<std::uint32_t>(limit)
+        ? 1U
+        : 0U;
+  }
+  return bad == 0;
+}
+
+}  // namespace
 
 Expected<> BasisLu::factor(const CscView& b)
 try {
@@ -342,10 +558,7 @@ try {
         .message = "BasisLu::factor: B must be square, col_ptr n + 1",
     });
   }
-  if (auto ok = gather(b, {}, /*square=*/true); !ok) {
-    return ok;
-  }
-  return factor_gathered();
+  return factor_new(b, {}, /*square=*/true);
 } catch (...) {
   drop_factor();
   throw;
@@ -361,21 +574,15 @@ try {
         .message = "BasisLu::factor: basic.size() must equal the rows of A",
     });
   }
-  for (const Index v : basic) {
-    if (v < 0 || v >= a.n_cols + a.n_rows) {
-      return std::unexpected(Error {
-          .status = Status::invalid,
-          .message = std::format("BasisLu::factor: basic index {} out of "
-                                 "[0, {})",
-                                 v,
-                                 a.n_cols + a.n_rows),
-      });
+  const Index limit = a.n_cols + a.n_rows;
+  if (!basis_lu_in_range(basic, limit)) {
+    for (const Index v : basic) {
+      if (v < 0 || v >= limit) {
+        return basis_lu_bad_index(v, limit);
+      }
     }
   }
-  if (auto ok = gather(a, basic, /*square=*/false); !ok) {
-    return ok;
-  }
-  return factor_gathered();
+  return factor_new(a, basic, /*square=*/false);
 } catch (...) {
   drop_factor();
   throw;
@@ -388,14 +595,7 @@ try {
   {
     return factor(b);
   }
-  if (auto ok = gather(b, {}, /*square=*/true); !ok) {
-    return ok;
-  }
-  if (refactor_gathered()) {
-    return {};
-  }
-  ++m_stats_.refactor_fallbacks;
-  return factor_gathered();
+  return refactor_in_order(b, {}, /*square=*/true);
 } catch (...) {
   drop_factor();
   throw;
@@ -404,23 +604,12 @@ try {
 Expected<> BasisLu::refactor(const CscView& a, std::span<const Index> basic)
 try {
   if (!m_factored_ || std::cmp_not_equal(basic.size(), m_m_) || a.n_rows != m_m_
-      || a.col_ptr.size() != static_cast<std::size_t>(a.n_cols) + 1)
+      || a.col_ptr.size() != static_cast<std::size_t>(a.n_cols) + 1
+      || !basis_lu_in_range(basic, a.n_cols + a.n_rows))
   {
-    return factor(a, basic);
+    return factor(a, basic);  // reports a bad index
   }
-  for (const Index v : basic) {
-    if (v < 0 || v >= a.n_cols + a.n_rows) {
-      return factor(a, basic);  // reports the bad index
-    }
-  }
-  if (auto ok = gather(a, basic, /*square=*/false); !ok) {
-    return ok;
-  }
-  if (refactor_gathered()) {
-    return {};
-  }
-  ++m_stats_.refactor_fallbacks;
-  return factor_gathered();
+  return refactor_in_order(a, basic, /*square=*/false);
 } catch (...) {
   drop_factor();
   throw;
@@ -433,18 +622,9 @@ void BasisLu::drop_factor() noexcept
   m_stats_ = stats;
 }
 
-/// Resets the recorded factor and sizes the per-row arrays.
+/// The pivot (row, slot) of value d, next in the order.
 void BasisLu::record_pivot(Index row, Index slot, double d)
 {
-  // close the L column of the previous pivot
-  if (m_np_ > 0) {
-    const Index prev = m_order_[m_np_ - 1];
-    const Index l_end = m_l_idx_.size();
-    if (l_end > m_l_start_.back()) {
-      m_l_prow_.push_back(prev);
-      m_l_start_.push_back(l_end);
-    }
-  }
   const double ad = std::abs(d);
   if (m_np_ == 0) {
     m_dmin_ = ad;
@@ -459,114 +639,55 @@ void BasisLu::record_pivot(Index row, Index slot, double d)
   m_prow_[slot] = row;
   m_pcol_[row] = slot;
   m_diag_[row] = d;
-  m_ur_start_[row] = m_ur_end_;
-  m_ur_len_[row] = 0;
+  m_row_done_[row] = 1;
+  m_col_done_[slot] = 1;
 }
 
-void BasisLu::record_l(Index row, double l)
+/// Closes the L column of the pivot `row`: what was appended to L since
+/// the last one.
+void BasisLu::close_l(Index row)
 {
-  m_l_idx_.push_back(row);
-  m_l_val_.push_back(l);
-}
-
-void BasisLu::record_u(Index slot, double u)
-{
-  if (u == 0.0) {
-    return;
+  const Index l_end = m_l_idx_.size();
+  if (l_end > m_l_start_.back()) {
+    m_l_prow_.push_back(row);
+    m_l_start_.push_back(l_end);
   }
-  basis_lu_ensure(m_ur_idx_, m_ur_end_ + 1, m_opts_.storage_headroom);
-  basis_lu_ensure(m_ur_val_, m_ur_end_ + 1, m_opts_.storage_headroom);
-  m_ur_idx_[m_ur_end_] = slot;
-  m_ur_val_[m_ur_end_] = u;
-  ++m_ur_end_;
-  ++m_ur_len_[m_order_[m_np_ - 1]];
-  ++m_uc_len_[slot];
 }
 
-/// The state every factor starts from (pivots, L, U, counts cleared)
-/// and B by row.
+/// The scalars and lists every factor starts from (after `gather`).
 void BasisLu::factor_begin()
 {
-  const Index m = m_m_;
   m_fwork_ = 0;
   m_fwork_mk_ = 0;
-  m_factored_ = false;
+  m_kn_ = 0;
   m_spike_valid_ = false;
   m_n_updates_ = 0;
   m_update_ = m_opts_.update;
-  m_np_ = 0;
   m_def_slots_.clear();
   m_def_rows_.clear();
   m_stats_.rank_deficiency = 0;
   m_stats_.kernel_dim = 0;
-
-  // written by record_pivot for every pivot before any read (the
-  // unpivoted rows / slots of a singular B get their reset below)
-  basis_lu_size(m_prow_, m);
-  basis_lu_size(m_pcol_, m);
-  basis_lu_size(m_diag_, m);
-  basis_lu_size(m_pos_, m);
-  basis_lu_size(m_ur_start_, m);
-  basis_lu_size(m_rcount_, m);  // triangular_phase
-  basis_lu_size(m_ccount_, m);
-  m_order_.reserve(m + m_opts_.update_limit + 1);
-  m_order_.resize(m);  // shrinks without writing; record_pivot fills it
   m_l_start_.clear();
   m_l_start_.push_back(0);
   m_l_idx_.clear();
   m_l_val_.clear();
   m_l_prow_.clear();
-  basis_lu_size(m_ur_len_, m);
-  basis_lu_size(m_uc_len_, m);
-  basis_lu_size(m_row_done_, m);
-  basis_lu_size(m_col_done_, m);
-  m_ur_end_ = 0;
-  basis_lu_ensure(m_ur_idx_, m_b_start_[m] + m, m_opts_.storage_headroom);
-  basis_lu_ensure(m_ur_val_, m_b_start_[m] + m, m_opts_.storage_headroom);
-
-  // the per-row / per-slot state that must start cleared, in one pass;
-  // B by row: running ends of the row counts gather left at each row
-  // (B by row once per gather: a refactor that falls back to a factor
-  // starts again from the same B)
-  const bool by_row = !m_br_ready_;
-  Index end = 0;
-  for (Index k = 0; k < m; ++k) {
-    m_ur_len_[k] = 0;
-    m_uc_len_[k] = 0;  // U column counts (record_u)
-    m_row_done_[k] = 0;
-    m_col_done_[k] = 0;
-    m_ccount_[k] = m_b_start_[k + 1] - m_b_start_[k];
-    if (by_row) {
-      end += m_br_start_[k];
-      m_br_start_[k] = end;
-    }
-  }
-  if (!by_row) {
-    return;
-  }
-  const Index nnz = m_b_start_[m];
-  m_br_start_[m] = nnz;
-  basis_lu_ensure(m_br_idx_, nnz, m_opts_.storage_headroom);
-  basis_lu_ensure(m_br_val_, nnz, m_opts_.storage_headroom);
-  // each row filled from its end, slots in decreasing order, so the rows
-  // list their slots in increasing order and each start lands in place
-  for (Index j = m - 1; j >= 0; --j) {
-    for (Index q = m_b_start_[j + 1] - 1; q >= m_b_start_[j]; --q) {
-      const Index at = --m_br_start_[m_b_idx_[q]];
-      m_br_idx_[at] = j;
-      m_br_val_[at] = m_b_val_[q];
-    }
-  }
-  m_br_ready_ = true;
 }
 
-Expected<> BasisLu::factor_gathered()
+Expected<> BasisLu::factor_new(const CscView& a,
+                               std::span<const Index> basic,
+                               bool square)
 {
-  const Index m = m_m_;
+  if (auto ok = gather(a, basic, square, /*split=*/true); !ok) {
+    return ok;
+  }
   ++m_stats_.factors;
   factor_begin();
-  triangular_phase();
+  column_singletons();
+  active_lines();
+  row_singletons();
   if (!kernel_phase()) {
+    const Index m = m_m_;
     // unpivoted rows / slots: B is singular
     for (Index j = 0; j < m; ++j) {
       if (m_col_done_[j] == 0) {
@@ -581,12 +702,13 @@ Expected<> BasisLu::factor_gathered()
     // the pivot maps of the unpivoted rows / slots (no record_pivot)
     for (const Index j : m_def_slots_) {
       m_prow_[j] = -1;
+      m_uc_len_[j] = 0;
     }
     for (const Index i : m_def_rows_) {
       m_pcol_[i] = -1;
       m_pos_[i] = -1;
       m_diag_[i] = 0.0;
-      m_ur_start_[i] = 0;
+      m_ur_len_[i] = 0;
     }
     if (!m_opts_.replace_singular) {
       const Index first = m_def_slots_.empty() ? 0 : m_def_slots_[0];
@@ -603,9 +725,8 @@ Expected<> BasisLu::factor_gathered()
     // to the old column and are dropped below.
     const Index nd = m_def_slots_.size();
     for (Index t = 0; t < nd; ++t) {
-      m_col_done_[m_def_slots_[t]] = 2;  // replaced
-      m_row_done_[m_def_rows_[t]] = 1;
       record_pivot(m_def_rows_[t], m_def_slots_[t], 1.0);
+      m_col_done_[m_def_slots_[t]] = 2;  // replaced
     }
     for (Index i = 0; i < m; ++i) {
       const Index b = m_ur_start_[i];
@@ -621,438 +742,447 @@ Expected<> BasisLu::factor_gathered()
       }
       m_ur_len_[i] = len;
     }
-    // the U column counts, after the dropped entries
-    std::ranges::fill(m_uc_len_, 0);
-    for (Index i = 0; i < m; ++i) {
-      for (Index t = 0; t < m_ur_len_[i]; ++t) {
-        ++m_uc_len_[m_ur_idx_[m_ur_start_[i] + t]];
-      }
-    }
     m_stats_.rank_deficiency = nd;
   }
+  m_fwork_ref_ = m_fwork_;
   finish_factor();
   return {};
 }
 
-bool BasisLu::data_pivot_ok(Index row, Index slot, double v) const noexcept
+/// The columns with one entry in the active rows, one after the other:
+/// no multipliers.
+void BasisLu::column_singletons()
 {
-  double rmax = 0.0;
-  for (Index q = m_br_start_[row]; q < m_br_start_[row + 1]; ++q) {
-    rmax = std::max(rmax, std::abs(m_br_val_[q]));
-  }
-  double cmax = 0.0;
-  for (Index q = m_b_start_[slot]; q < m_b_start_[slot + 1]; ++q) {
-    cmax = std::max(cmax, std::abs(m_b_val_[q]));
-  }
-  return std::abs(v) > m_opts_.pivot_tolerance * std::min(rmax, cmax);
-}
-
-void BasisLu::triangular_phase()
-{
-  const Index m = m_m_;
-  const double u = m_opts_.pivot_threshold;
   // above the floor of the largest entry of B: above that of any line
   const double floor = m_opts_.pivot_tolerance * m_b_max_;
-  const auto pivot_ok = [&](Index i, Index j, double v)
-  { return std::abs(v) > floor || data_pivot_ok(i, j, v); };
-  basis_lu_ensure(m_queue_, m, m_opts_.storage_headroom);
-  // column singletons: one entry in the active rows, no multipliers
-  Index qn = 0;
-  for (Index j = 0; j < m; ++j) {
-    if (m_ccount_[j] == 1) {
-      m_queue_[qn++] = j;
-    }
-  }
+  std::uint8_t* const row_done = m_row_done_.data();
+  std::uint8_t* const col_done = m_col_done_.data();
+  Index* const queue = m_queue_.data();
+  Index* const ccount = m_ccount_.data();
+  Index* const b_idx = m_b_idx_.data();
+  double* const b_val = m_b_val_.data();
+  Index* const ur_idx = m_ur_idx_.data();
+  double* const ur_val = m_ur_val_.data();
+  Index qn = m_queue_n_;
   while (qn > 0) {
-    const Index j = m_queue_[--qn];
-    if (m_col_done_[j] != 0 || m_ccount_[j] != 1) {
-      continue;
+    const Index j = queue[--qn];
+    if (ccount[j] != 1) {
+      continue;  // its row went to another column: 0 now
     }
-    Index i = -1;
-    double v = 0.0;
-    for (Index q = m_b_start_[j]; q < m_b_start_[j + 1]; ++q) {
-      if (m_row_done_[m_b_idx_[q]] == 0) {
-        i = m_b_idx_[q];
-        v = m_b_val_[q];
-        break;
+    const Index b = m_b_start_[j];
+    const Index e = b + m_uc_len_[j];
+    Index p = b;
+    while (row_done[b_idx[p]] != 0) {
+      ++p;
+    }
+    const Index i = b_idx[p];
+    const double v = b_val[p];
+    const Index rb = m_ur_start_[i];
+    const Index re = rb + m_ur_len_[i];
+    if (!(std::abs(v) > floor)) {
+      // its own row and column decide
+      double rmax = 0.0;
+      for (Index q = rb; q < re; ++q) {
+        rmax = std::max(rmax, std::abs(ur_val[q]));
       }
-    }
-    if (i < 0 || !pivot_ok(i, j, v)) {
-      continue;  // left to the kernel (it fails there: singular)
+      double cmax = 0.0;
+      for (Index q = b; q < e; ++q) {
+        cmax = std::max(cmax, std::abs(b_val[q]));
+      }
+      if (!(std::abs(v) > m_opts_.pivot_tolerance * std::min(rmax, cmax))) {
+        continue;  // left to the kernel (it fails there: singular)
+      }
     }
     record_pivot(i, j, v);
-    m_row_done_[i] = 1;
-    m_col_done_[j] = 1;
-    // the active part of row i is its U row (record_u inlined: the room
-    // for every entry of B was made by factor_gathered)
-    Index* ur_idx = m_ur_idx_.data();
-    double* ur_val = m_ur_val_.data();
-    Index end = m_ur_end_;
-    for (Index q = m_br_start_[i]; q < m_br_start_[i + 1]; ++q) {
-      const Index c = m_br_idx_[q];
-      if (m_col_done_[c] != 0) {
-        continue;
-      }
-      const double u = m_br_val_[q];
-      if (u != 0.0) {
-        ur_idx[end] = c;
-        ur_val[end] = u;
-        ++end;
-        ++m_uc_len_[c];
-      }
-      if (--m_ccount_[c] == 1) {
-        m_queue_[qn++] = c;
-      }
+    // the rest of the column is in U: its first m_uc_len_ entries, as in
+    // every column once `active_lines` is done
+    b_idx[p] = b_idx[e - 1];
+    b_val[p] = b_val[e - 1];
+    b_idx[e - 1] = i;
+    b_val[e - 1] = v;
+    m_uc_len_[j] = e - 1 - b;
+    // the active part of row i is its U row, next in the pivot order
+    const Index u0 = m_ur_end_;
+    Index w = u0;
+    for (Index q = rb; q < re; ++q) {
+      const Index c = ur_idx[q];
+      const Index act = 1 - col_done[c];
+      const Index cnt = ccount[c] - act;
+      ur_idx[w] = c;
+      ur_val[w] = ur_val[q];
+      w += act;
+      ccount[c] = cnt;
+      queue[qn] = c;
+      qn += cnt == 1 ? act : 0;
     }
-    m_ur_len_[i] = end - m_ur_end_;
-    m_ur_end_ = end;
+    m_ur_start_[i] = u0;
+    m_ur_len_[i] = w - u0;
+    m_ur_end_ = w;
   }
-  // active row counts, and the row singletons: one entry in the active
-  // columns, multipliers but no fill; the threshold test keeps the
-  // multipliers bounded by 1 / u
-  qn = 0;
-  for (Index i = 0; i < m; ++i) {
-    Index c = 0;
-    if (m_row_done_[i] == 0) {
-      for (Index q = m_br_start_[i]; q < m_br_start_[i + 1]; ++q) {
-        c += m_col_done_[m_br_idx_[q]] == 0 ? 1 : 0;
-      }
-      if (c == 1) {
-        m_queue_[qn++] = i;
-      }
+}
+
+/// What the column singletons left: the rows cut to their active slots
+/// and counted, each column parted into its U entries (rows done) and its
+/// active ones, and the pivot floors of both, from the whole lines of B.
+void BasisLu::active_lines()
+{
+  const Index m = m_m_;
+  m_n_rows_ = 0;
+  if (m_np_ == m) {
+    m_n_slots_ = 0;
+    return;
+  }
+  const double tol = m_opts_.pivot_tolerance;
+  basis_lu_size(m_r_floor_, m);
+  basis_lu_size(m_c_floor_, m);
+  basis_lu_size(m_kc_max_, m);
+  basis_lu_ensure(m_rows_, m - m_np_ + 1, m_opts_.storage_headroom);
+  const std::uint8_t* const row_done = m_row_done_.data();
+  const std::uint8_t* const col_done = m_col_done_.data();
+  Index* const rows = m_rows_.data();
+  const Index left = m - m_np_;
+  Index nr = 0;
+  for (Index i = 0; nr < left; ++i) {
+    rows[nr] = i;
+    nr += 1 - row_done[i];
+  }
+  m_n_rows_ = nr;
+  Index* const queue = m_queue_.data();
+  Index* const ur_idx = m_ur_idx_.data();
+  const double* const ur_val = m_ur_val_.data();
+  Index qn = 0;
+  for (Index t = 0; t < nr; ++t) {
+    const Index i = rows[t];
+    const Index b = m_ur_start_[i];
+    const Index e = b + m_ur_len_[i];
+    Index w = b;
+    double rmax = 0.0;
+    for (Index q = b; q < e; ++q) {
+      const Index c = ur_idx[q];
+      const double av = std::abs(ur_val[q]);
+      rmax = av > rmax ? av : rmax;
+      ur_idx[w] = c;
+      w += 1 - col_done[c];
     }
-    m_rcount_[i] = c;
+    m_ur_len_[i] = w - b;
+    m_rcount_[i] = w - b;
+    m_r_floor_[i] = tol * rmax;
+    queue[qn] = i;
+    qn += w - b == 1 ? 1 : 0;
   }
-  while (qn > 0) {
-    const Index i = m_queue_[--qn];
-    if (m_row_done_[i] != 0 || m_rcount_[i] != 1) {
+  m_queue_n_ = qn;
+  Index* const slots = m_slots_.data();
+  Index* const b_idx = m_b_idx_.data();
+  double* const b_val = m_b_val_.data();
+  Index ns = 0;
+  for (Index t = 0; t < m_n_slots_; ++t) {
+    const Index j = slots[t];
+    if (col_done[j] != 0) {
       continue;
     }
-    Index j = -1;
-    double v = 0.0;
-    for (Index q = m_br_start_[i]; q < m_br_start_[i + 1]; ++q) {
-      if (m_col_done_[m_br_idx_[q]] == 0) {
-        j = m_br_idx_[q];
-        v = m_br_val_[q];
-        break;
-      }
-    }
-    if (j < 0) {
-      continue;
-    }
+    slots[ns++] = j;
+    const Index b = m_b_start_[j];
+    const Index e = b + m_uc_len_[j];
+    Index w = b;
     double cmax = 0.0;
-    for (Index q = m_b_start_[j]; q < m_b_start_[j + 1]; ++q) {
-      if (m_row_done_[m_b_idx_[q]] == 0) {
-        cmax = std::max(cmax, std::abs(m_b_val_[q]));
-      }
+    double amax = 0.0;
+    for (Index q = b; q < e; ++q) {
+      const Index k = b_idx[q];
+      const double v = b_val[q];
+      const double av = std::abs(v);
+      const bool done = row_done[k] != 0;
+      cmax = av > cmax ? av : cmax;
+      const double act = done ? 0.0 : av;
+      amax = act > amax ? act : amax;
+      b_idx[q] = b_idx[w];
+      b_val[q] = b_val[w];
+      b_idx[w] = k;
+      b_val[w] = v;
+      w += done ? 1 : 0;
     }
-    if (std::abs(v) < u * cmax || !pivot_ok(i, j, v)) {
+    m_uc_len_[j] = w - b;  // the kernel adds its own
+    m_ccount_[j] = e - w;
+    m_c_floor_[j] = tol * cmax;
+    m_kc_max_[j] = amax;
+  }
+  m_n_slots_ = ns;
+}
+
+/// The rows with one entry in the active columns, one after the other:
+/// multipliers but no fill (see `k_row_singleton_slack`).
+void BasisLu::row_singletons()
+{
+  const double u = k_row_singleton_slack * m_opts_.pivot_threshold;
+  std::uint8_t* const col_done = m_col_done_.data();
+  Index* const queue = m_queue_.data();
+  Index* const rcount = m_rcount_.data();
+  Index qn = m_n_rows_ > 0 ? m_queue_n_ : 0;
+  while (qn > 0) {
+    const Index i = queue[--qn];
+    if (rcount[i] != 1) {
+      continue;
+    }
+    Index at = m_ur_start_[i];
+    while (col_done[m_ur_idx_[at]] != 0) {
+      ++at;
+    }
+    const Index j = m_ur_idx_[at];
+    const Index b = m_b_start_[j] + m_uc_len_[j];
+    const Index e = b + m_ccount_[j];
+    Index p = b;
+    while (m_b_idx_[p] != i) {
+      ++p;
+    }
+    const double v = m_b_val_[p];
+    const double a = std::abs(v);
+    if (a < u * m_kc_max_[j] || !above_floor(a, m_r_floor_[i], m_c_floor_[j])) {
       continue;  // left to the kernel's threshold search
     }
     record_pivot(i, j, v);
-    m_row_done_[i] = 1;
-    m_col_done_[j] = 1;
-    for (Index q = m_b_start_[j]; q < m_b_start_[j + 1]; ++q) {
-      const Index k = m_b_idx_[q];
-      if (m_row_done_[k] != 0) {
-        continue;
+    m_ur_start_[i] = m_ur_end_;
+    m_ur_len_[i] = 0;
+    if (e - b > 1) {
+      for (Index q = b; q < e; ++q) {
+        const Index k = m_b_idx_[q];
+        if (q == p) {
+          continue;
+        }
+        m_l_idx_.push_back(k);
+        m_l_val_.push_back(m_b_val_[q] / v);
+        const Index cnt = --rcount[k];
+        queue[qn] = k;
+        qn += cnt == 1 ? 1 : 0;
       }
-      record_l(k, m_b_val_[q] / v);
-      if (--m_rcount_[k] == 1) {
-        m_queue_[qn++] = k;
-      }
+      close_l(i);
     }
   }
 }
 
 // ------------------------------------------------------------------ kernel
 
-void BasisLu::kernel_load(bool all)
+/// The active submatrix, in its own numbering (rows and columns 0..nk-1,
+/// so that the state of the kernel is as compact as the kernel): columns
+/// with values, rows as a pattern.  The rows and slots left by
+/// `active_lines` that are pivoted by now are skipped.
+Index BasisLu::kernel_load()
 {
-  const Index m = m_m_;
-  basis_lu_size(m_kc_start_, m);
-  basis_lu_size(m_kc_len_, m);
-  basis_lu_size(m_kc_cap_, m);
-  basis_lu_size(m_kr_start_, m);
-  basis_lu_size(m_kr_len_, m);
-  basis_lu_size(m_kr_cap_, m);
-  basis_lu_size(m_kc_max_, m);
-  basis_lu_size(m_r_floor_, m);
-  basis_lu_size(m_c_floor_, m);
-  // the active entries per line: after the triangular phase its active
-  // column / row counts are exact (no pass over B); all = B itself
-  if (all) {
-    basis_lu_size(m_ccount_, m);
-    basis_lu_assign(m_rcount_, m, Index {0});
-    for (Index j = 0; j < m; ++j) {
-      m_ccount_[j] = m_b_start_[j + 1] - m_b_start_[j];
-      for (Index q = m_b_start_[j]; q < m_b_start_[j + 1]; ++q) {
-        ++m_rcount_[m_b_idx_[q]];
-      }
-    }
-  }
-  // room: each line gets its length plus slack, the arrays twice that;
-  // the lines start empty (filled below)
+  const double headroom = m_opts_.storage_headroom;
+  const Index nk = m_m_ - m_np_;
+  m_kn_ = nk;
+  basis_lu_size(m_mark_, m_m_);  // row / slot -> kernel line
+  basis_lu_ensure(m_kcol_, nk, headroom);
+  basis_lu_ensure(m_krow_, nk, headroom);
+  // rows: their slots, renumbered below
+  Index* const local = m_mark_.data();
+  Index nc = 0;
   Index nnz = 0;
-  Index pc = 0;
-  Index pr = 0;
-  for (Index k = 0; k < m; ++k) {
-    const Index lc = all || m_col_done_[k] == 0 ? m_ccount_[k] : 0;
-    const Index lr = all || m_row_done_[k] == 0 ? m_rcount_[k] : 0;
-    nnz += lc;
-    m_kc_start_[k] = pc;
-    m_kc_cap_[k] = lc + (lc > 0 ? 4 : 0);
-    m_kc_len_[k] = 0;
-    m_kc_max_[k] = -1.0;
-    pc += m_kc_cap_[k];
-    m_kr_start_[k] = pr;
-    m_kr_cap_[k] = lr + (lr > 0 ? 4 : 0);
-    m_kr_len_[k] = 0;
-    pr += m_kr_cap_[k];
-  }
-  basis_lu_ensure(m_kc_idx_, (2 * pc) + nnz, m_opts_.storage_headroom);
-  basis_lu_ensure(m_kc_val_, (2 * pc) + nnz, m_opts_.storage_headroom);
-  basis_lu_ensure(m_kr_idx_, (2 * pr) + nnz, m_opts_.storage_headroom);
-  m_kc_end_ = pc;
-  m_kr_end_ = pr;
-  // the pivot floors start from the whole lines of B (its entries in the
-  // lines pivoted already included): B by row exists unless all is set,
-  // and then the loop below meets every entry
-  const double tol = m_opts_.pivot_tolerance;
-  for (Index i = 0; i < m; ++i) {
-    double rmax = 0.0;
-    if (!all && m_row_done_[i] == 0) {
-      for (Index q = m_br_start_[i]; q < m_br_start_[i + 1]; ++q) {
-        rmax = std::max(rmax, std::abs(m_br_val_[q]));
-      }
-    }
-    m_r_floor_[i] = tol * rmax;
-  }
-  for (Index j = 0; j < m; ++j) {
-    if (!all && m_col_done_[j] != 0) {
+  for (Index t = 0; t < m_n_slots_; ++t) {
+    const Index j = m_slots_[t];
+    if (m_col_done_[j] != 0) {
       continue;
     }
-    double cmax = 0.0;
-    for (Index q = m_b_start_[j]; q < m_b_start_[j + 1]; ++q) {
-      const Index i = m_b_idx_[q];
-      const double a = std::abs(m_b_val_[q]);
-      cmax = std::max(cmax, a);
-      if (all) {
-        m_r_floor_[i] = std::max(m_r_floor_[i], tol * a);
-      }
-      if (all || m_row_done_[i] == 0) {
-        const Index cq = m_kc_start_[j] + m_kc_len_[j]++;
-        m_kc_idx_[cq] = i;
-        m_kc_val_[cq] = m_b_val_[q];
-        m_kr_idx_[m_kr_start_[i] + m_kr_len_[i]++] = j;
-      }
+    local[j] = nc;
+    const Index len = m_ccount_[j];
+    m_kcol_[nc++] = {
+        .start = nnz,
+        .len = len,
+        .cap = len + 4,
+        .id = j,
+        .floor = m_c_floor_[j],
+        .max = m_kc_max_[j],
+    };
+    nnz += len + 4;
+  }
+  assert(nc == nk);
+  basis_lu_ensure(m_kr_idx_, (3 * nnz) + 1, headroom);
+  Index nr = 0;
+  Index end = 0;
+  for (Index t = 0; t < m_n_rows_; ++t) {
+    const Index i = m_rows_[t];
+    if (m_row_done_[i] != 0) {
+      continue;
     }
-    m_c_floor_[j] = tol * cmax;
+    const Index b = m_ur_start_[i];
+    const Index e = b + m_ur_len_[i];
+    Index w = end;
+    for (Index q = b; q < e; ++q) {
+      const Index c = m_ur_idx_[q];
+      m_kr_idx_[w] = local[c];
+      w += m_col_done_[c] == 0 ? 1 : 0;
+    }
+    m_ur_len_[i] = 0;
+    m_krow_[nr++] = {
+        .start = end,
+        .len = w - end,
+        .cap = w - end + 4,
+        .id = i,
+        .floor = m_r_floor_[i],
+    };
+    end = w + 4;
   }
-#ifndef NDEBUG
-  for (Index k = 0; k < m; ++k) {
-    assert((!all && m_col_done_[k] != 0) || m_kc_len_[k] == m_ccount_[k]);
-    assert((!all && m_row_done_[k] != 0) || m_kr_len_[k] == m_rcount_[k]);
+  assert(nr == nk);
+  m_kr_end_ = end;
+  for (Index r = 0; r < nk; ++r) {
+    local[m_krow_[r].id] = r;
   }
-#endif
-  // kernel_eliminate checks every mark on use: no reset needed
-  basis_lu_size(m_mark_, m);
-  basis_lu_ensure(m_queue_, m, m_opts_.storage_headroom);
+  basis_lu_ensure(m_kc_idx_, 3 * nnz, headroom);
+  basis_lu_ensure(m_kc_val_, 3 * nnz, headroom);
+  for (Index c = 0; c < nk; ++c) {
+    const KernelLine& k = m_kcol_[c];
+    const Index b = m_b_start_[k.id] + m_uc_len_[k.id];
+    for (Index t = 0; t < k.len; ++t) {
+      m_kc_idx_[k.start + t] = local[m_b_idx_[b + t]];
+      m_kc_val_[k.start + t] = m_b_val_[b + t];
+    }
+  }
+  m_kc_end_ = nnz;
+  // scratch of kernel_eliminate
+  basis_lu_ensure(m_queue_, nk, headroom);
+  basis_lu_ensure(m_tmp_idx_, nk, headroom);
+  basis_lu_ensure(m_tmp_val_, nk, headroom);
+  if (m_kw_.size() < nk) {
+    basis_lu_ensure(m_kw_, nk, headroom);
+  }
+  std::fill_n(m_kw_.begin(), nk, 0.0);
+  basis_lu_ensure(m_kseen_, nk, headroom);
+  std::fill_n(m_kseen_.begin(), nk, 0);
+  m_kstamp_ = 0;
+  return nk;
 }
 
-double BasisLu::kernel_col_max(Index c)
+Index BasisLu::kernel_find(const KernelLine& col, Index row) const noexcept
 {
-  if (m_kc_max_[c] < 0.0) {
-    double mx = 0.0;
-    const Index b = m_kc_start_[c];
-    for (Index t = 0; t < m_kc_len_[c]; ++t) {
-      mx = std::max(mx, std::abs(m_kc_val_[b + t]));
-    }
-    m_kc_max_[c] = mx;
-  }
-  return m_kc_max_[c];
-}
-
-Index BasisLu::kernel_find(Index col, Index row) const noexcept
-{
-  const Index b = m_kc_start_[col];
-  for (Index t = 0; t < m_kc_len_[col]; ++t) {
-    if (m_kc_idx_[b + t] == row) {
-      return b + t;
+  for (Index q = col.start; q < col.start + col.len; ++q) {
+    if (m_kc_idx_[q] == row) {
+      return q;
     }
   }
   return -1;
 }
 
-void BasisLu::kernel_compact_cols()
+double BasisLu::kernel_col_max(KernelLine& col) const noexcept
 {
-  // copy the live columns to the front, in order of their start, through
-  // the scratch arrays (sized once, reused)
-  const Index m = m_m_;
-  // each live column gets its length + 4: that may exceed the old end
-  // (a full column had no slack), so size both arrays for it first
-  Index need = 0;
-  for (Index c = 0; c < m; ++c) {
-    if (m_col_done_[c] == 0 && m_kc_cap_[c] != 0) {
-      need += m_kc_len_[c] + 4;
+  if (col.max < 0.0) {
+    double mx = 0.0;
+    for (Index q = col.start; q < col.start + col.len; ++q) {
+      mx = std::max(mx, std::abs(m_kc_val_[q]));
+    }
+    col.max = mx;
+  }
+  return col.max;
+}
+
+/// Moves a full kernel line to the end of the array, where it gets more
+/// room; when the array is full, the live lines go to its front first.
+void BasisLu::kernel_room(bool is_col, Index k)
+{
+  auto& lines = is_col ? m_kcol_ : m_krow_;
+  auto& idx = is_col ? m_kc_idx_ : m_kr_idx_;
+  Index& end = is_col ? m_kc_end_ : m_kr_end_;
+  const Index len = lines[k].len;
+  const Index cap = (2 * len) + 4;
+  if (cap > idx.size() - end) {
+    kernel_compact(is_col);
+    basis_lu_ensure(idx, end + cap, m_opts_.storage_headroom);
+    if (is_col) {
+      basis_lu_ensure(m_kc_val_, end + cap, m_opts_.storage_headroom);
     }
   }
-  basis_lu_ensure(m_tmp_idx_, need, m_opts_.storage_headroom);
-  basis_lu_ensure(m_tmp_val_, need, m_opts_.storage_headroom);
-  basis_lu_ensure(m_kc_idx_, need, m_opts_.storage_headroom);
-  basis_lu_ensure(m_kc_val_, need, m_opts_.storage_headroom);
+  KernelLine& line = lines[k];
+  std::copy_n(idx.begin() + line.start, len, idx.begin() + end);
+  if (is_col) {
+    std::copy_n(m_kc_val_.begin() + line.start, len, m_kc_val_.begin() + end);
+  }
+  line.start = end;
+  line.cap = cap;
+  end += cap;
+}
+
+void BasisLu::kernel_compact(bool is_col)
+{
+  auto& lines = is_col ? m_kcol_ : m_krow_;
+  auto& idx = is_col ? m_kc_idx_ : m_kr_idx_;
+  // each live line gets its length + 4: that may exceed the old end (a
+  // full line had no slack), so size the arrays for it first
+  Index need = 0;
+  for (Index k = 0; k < m_kn_; ++k) {
+    need += lines[k].cap > 0 ? lines[k].len + 4 : 0;
+  }
+  basis_lu_ensure(m_kcopy_idx_, need, m_opts_.storage_headroom);
+  basis_lu_ensure(idx, need, m_opts_.storage_headroom);
+  if (is_col) {
+    basis_lu_ensure(m_kcopy_val_, need, m_opts_.storage_headroom);
+    basis_lu_ensure(m_kc_val_, need, m_opts_.storage_headroom);
+  }
   Index p = 0;
-  for (Index c = 0; c < m; ++c) {
-    if (m_col_done_[c] != 0 || m_kc_cap_[c] == 0) {
-      m_kc_cap_[c] = 0;
-      m_kc_len_[c] = 0;
+  for (Index k = 0; k < m_kn_; ++k) {
+    KernelLine& line = lines[k];
+    if (line.cap <= 0) {
       continue;
     }
-    const Index b = m_kc_start_[c];
-    for (Index t = 0; t < m_kc_len_[c]; ++t) {
-      m_tmp_idx_[p + t] = m_kc_idx_[b + t];
-      m_tmp_val_[p + t] = m_kc_val_[b + t];
+    std::copy_n(idx.begin() + line.start, line.len, m_kcopy_idx_.begin() + p);
+    if (is_col) {
+      std::copy_n(
+          m_kc_val_.begin() + line.start, line.len, m_kcopy_val_.begin() + p);
     }
-    m_kc_start_[c] = p;
-    m_kc_cap_[c] = m_kc_len_[c] + 4;
-    p += m_kc_cap_[c];
+    line.start = p;
+    line.cap = line.len + 4;
+    p += line.cap;
   }
-  for (Index q = 0; q < p; ++q) {
-    m_kc_idx_[q] = m_tmp_idx_[q];
-    m_kc_val_[q] = m_tmp_val_[q];
+  std::copy_n(m_kcopy_idx_.begin(), p, idx.begin());
+  if (is_col) {
+    std::copy_n(m_kcopy_val_.begin(), p, m_kc_val_.begin());
   }
-  m_kc_end_ = p;
+  (is_col ? m_kc_end_ : m_kr_end_) = p;
 }
 
-void BasisLu::kernel_compact_rows()
+/// Files line k under its length (count buckets, doubly linked).
+void BasisLu::bucket_insert(bool is_col, Index k) noexcept
 {
-  const Index m = m_m_;
-  // each live row gets its length + 4 (see kernel_compact_cols)
-  Index need = 0;
-  for (Index r = 0; r < m; ++r) {
-    if (m_row_done_[r] == 0 && m_kr_cap_[r] != 0) {
-      need += m_kr_len_[r] + 4;
-    }
-  }
-  basis_lu_ensure(m_tmp_idx_, need, m_opts_.storage_headroom);
-  basis_lu_ensure(m_kr_idx_, need, m_opts_.storage_headroom);
-  Index p = 0;
-  for (Index r = 0; r < m; ++r) {
-    if (m_row_done_[r] != 0 || m_kr_cap_[r] == 0) {
-      m_kr_cap_[r] = 0;
-      m_kr_len_[r] = 0;
-      continue;
-    }
-    const Index b = m_kr_start_[r];
-    for (Index t = 0; t < m_kr_len_[r]; ++t) {
-      m_tmp_idx_[p + t] = m_kr_idx_[b + t];
-    }
-    m_kr_start_[r] = p;
-    m_kr_cap_[r] = m_kr_len_[r] + 4;
-    p += m_kr_cap_[r];
-  }
-  for (Index q = 0; q < p; ++q) {
-    m_kr_idx_[q] = m_tmp_idx_[q];
-  }
-  m_kr_end_ = p;
-}
-
-void BasisLu::kernel_col_room(Index c, Index extra)
-{
-  const Index len = m_kc_len_[c];
-  if (len + extra <= m_kc_cap_[c]) {
-    return;
-  }
-  const Index cap = len + extra + std::max<Index>(4, len);
-  if (m_kc_end_ + cap > m_kc_idx_.size()) {
-    kernel_compact_cols();
-    if (m_kc_end_ + cap > m_kc_idx_.size()) {
-      basis_lu_ensure(m_kc_idx_, m_kc_end_ + cap, m_opts_.storage_headroom);
-      basis_lu_ensure(m_kc_val_, m_kc_end_ + cap, m_opts_.storage_headroom);
-    }
-  }
-  const Index b = m_kc_start_[c];
-  const Index nb = m_kc_end_;
-  for (Index t = 0; t < len; ++t) {
-    m_kc_idx_[nb + t] = m_kc_idx_[b + t];
-    m_kc_val_[nb + t] = m_kc_val_[b + t];
-  }
-  m_kc_start_[c] = nb;
-  m_kc_cap_[c] = cap;
-  m_kc_end_ += cap;
-}
-
-void BasisLu::kernel_row_room(Index r, Index extra)
-{
-  const Index len = m_kr_len_[r];
-  if (len + extra <= m_kr_cap_[r]) {
-    return;
-  }
-  const Index cap = len + extra + std::max<Index>(4, len);
-  if (m_kr_end_ + cap > m_kr_idx_.size()) {
-    kernel_compact_rows();
-    if (m_kr_end_ + cap > m_kr_idx_.size()) {
-      basis_lu_ensure(m_kr_idx_, m_kr_end_ + cap, m_opts_.storage_headroom);
-    }
-  }
-  const Index b = m_kr_start_[r];
-  const Index nb = m_kr_end_;
-  for (Index t = 0; t < len; ++t) {
-    m_kr_idx_[nb + t] = m_kr_idx_[b + t];
-  }
-  m_kr_start_[r] = nb;
-  m_kr_cap_[r] = cap;
-  m_kr_end_ += cap;
-}
-
-// count buckets: nodes [0, m) are columns, [m, 2m) rows; the count a
-// node was filed under is kept in m_ccount_ / m_rcount_
-void BasisLu::bucket_insert(bool is_col, Index k, Index cnt) noexcept
-{
-  const Index node = is_col ? k : m_m_ + k;
+  auto& lines = is_col ? m_kcol_ : m_krow_;
   auto& head = is_col ? m_bk_head_c_ : m_bk_head_r_;
-  (is_col ? m_ccount_ : m_rcount_)[k] = cnt;
-  m_bk_prev_[node] = -1;
-  m_bk_next_[node] = head[cnt];
-  if (head[cnt] >= 0) {
-    m_bk_prev_[head[cnt]] = node;
+  KernelLine& line = lines[k];
+  const Index cnt = line.len;
+  line.bucket = cnt;
+  line.prev = -1;
+  line.next = head[cnt];
+  if (line.next >= 0) {
+    lines[line.next].prev = k;
   }
-  head[cnt] = node;
+  head[cnt] = k;
+  m_bk_top_ = std::max(m_bk_top_, cnt);
 }
 
+/// Takes line k out of its bucket; nothing when it is in none (parked).
 void BasisLu::bucket_remove(bool is_col, Index k) noexcept
 {
-  if (!is_col && m_parked_[k] != 0) {
-    m_parked_[k] = 0;  // out of the buckets already
+  auto& lines = is_col ? m_kcol_ : m_krow_;
+  KernelLine& line = lines[k];
+  if (line.bucket < 0) {
     return;
   }
-  const Index node = is_col ? k : m_m_ + k;
-  auto& head = is_col ? m_bk_head_c_ : m_bk_head_r_;
-  const Index cnt = (is_col ? m_ccount_ : m_rcount_)[k];
-  const Index p = m_bk_prev_[node];
-  const Index n = m_bk_next_[node];
-  if (p >= 0) {
-    m_bk_next_[p] = n;
+  if (line.prev >= 0) {
+    lines[line.prev].next = line.next;
   } else {
-    head[cnt] = n;
+    (is_col ? m_bk_head_c_ : m_bk_head_r_)[line.bucket] = line.next;
   }
-  if (n >= 0) {
-    m_bk_prev_[n] = p;
+  if (line.next >= 0) {
+    lines[line.next].prev = line.prev;
   }
+  line.bucket = -1;
 }
 
 bool BasisLu::markowitz_pick(Index& pr, Index& pc)
 {
-  const Index m = m_m_;
   const double u = m_opts_.pivot_threshold;
   const Index limit = std::max<Index>(1, m_opts_.search_limit);
+  const bool park = m_opts_.park_rejected_rows;
   std::int64_t best = std::numeric_limits<std::int64_t>::max();
   double best_abs = 0.0;
   Index searched = 0;
   bool found = false;
-  const auto consider = [&](Index r, Index c, double v, std::int64_t cost)
+  const auto consider = [&](Index r, Index c, double a, std::int64_t cost)
   {
-    const double a = std::abs(v);
     if (cost < best || (cost == best && a > best_abs)) {
       best = cost;
       best_abs = a;
@@ -1061,59 +1191,68 @@ bool BasisLu::markowitz_pick(Index& pr, Index& pc)
       found = true;
     }
   };
-  for (Index cnt = 1; cnt <= m; ++cnt) {
+  // a line none of whose entries is an acceptable pivot leaves its
+  // bucket, so that later searches do not scan it again (Suhl and Suhl
+  // 1990 keep such rows out of the search in the same way); a change of
+  // the line brings it back, and so does a search that finds nothing
+  const auto set_aside = [&](bool is_col, Index k)
+  {
+    bucket_remove(is_col, k);
+    m_parked_list_.push_back(is_col ? k : -k - 1);
+  };
+  for (Index cnt = 1; cnt <= m_bk_top_; ++cnt) {
     const auto floor_cost = static_cast<std::int64_t>(cnt - 1) * (cnt - 1);
-    for (Index node = m_bk_head_c_[cnt]; node >= 0; node = m_bk_next_[node]) {
-      const Index c = node;
-      const double cmax = kernel_col_max(c);
-      const Index b = m_kc_start_[c];
-      m_fwork_mk_ += 1 + m_kc_len_[c];
-      for (Index t = 0; t < m_kc_len_[c]; ++t) {
-        const double v = m_kc_val_[b + t];
-        const double a = std::abs(v);
-        const Index r = m_kc_idx_[b + t];
-        if (a >= u * cmax && above_floor(a, r, c)) {
-          consider(
-              r, c, v, static_cast<std::int64_t>(m_kr_len_[r] - 1) * (cnt - 1));
-        }
-      }
-      if (found && (++searched >= limit || best <= floor_cost)) {
-        return true;
-      }
-    }
-    for (Index node = m_bk_head_r_[cnt]; node >= 0;) {
-      const Index next = m_bk_next_[node];
-      const Index r = node - m;
-      const Index b = m_kr_start_[r];
+    const double u_row = cnt == 1 ? k_row_singleton_slack * u : u;
+    for (Index c = m_bk_head_c_[cnt]; c >= 0;) {
+      KernelLine& col = m_kcol_[c];
+      const Index next = col.next;
+      const double least = u * kernel_col_max(col);
       bool any = false;
-      m_fwork_mk_ += 1 + m_kr_len_[r];
-      for (Index t = 0; t < m_kr_len_[r]; ++t) {
-        const Index c = m_kr_idx_[b + t];
-        m_fwork_mk_ += m_kc_len_[c];  // kernel_find
-        const Index q = kernel_find(c, r);
-        if (q < 0) {
+      m_fwork_mk_ += 1 + col.len;
+      for (Index q = col.start; q < col.start + col.len; ++q) {
+        const double a = std::abs(m_kc_val_[q]);
+        if (a < least) {
           continue;
         }
-        const double v = m_kc_val_[q];
-        const double a = std::abs(v);
-        if (a >= u * kernel_col_max(c) && above_floor(a, r, c)) {
+        const Index r = m_kc_idx_[q];
+        const KernelLine& row = m_krow_[r];
+        if (above_floor(a, row.floor, col.floor)) {
           any = true;
-          consider(
-              r, c, v, static_cast<std::int64_t>(cnt - 1) * (m_kc_len_[c] - 1));
+          consider(r, c, a, static_cast<std::int64_t>(row.len - 1) * (cnt - 1));
         }
       }
-      if (!any && m_opts_.park_rejected_rows) {
-        // no entry of the row is an acceptable pivot: park the row, so
-        // that later searches do not scan it again (Suhl and Suhl 1990
-        // keep such rows out of the search in the same way); a change of
-        // its count brings it back
-        bucket_remove(/*is_col=*/false, r);
-        m_parked_[r] = 1;
-        m_parked_list_.push_back(r);
+      if (!any && park) {
+        set_aside(/*is_col=*/true, c);
       } else if (found && (++searched >= limit || best <= floor_cost)) {
         return true;
       }
-      node = next;
+      c = next;
+    }
+    for (Index r = m_bk_head_r_[cnt]; r >= 0;) {
+      const KernelLine& row = m_krow_[r];
+      const Index next = row.next;
+      bool any = false;
+      m_fwork_mk_ += 1 + row.len;
+      for (Index t = row.start; t < row.start + row.len; ++t) {
+        const Index c = m_kr_idx_[t];
+        KernelLine& col = m_kcol_[c];
+        m_fwork_mk_ += col.len;  // kernel_find
+        const Index q = kernel_find(col, r);
+        assert(q >= 0);
+        const double a = std::abs(m_kc_val_[q]);
+        if (a >= u_row * kernel_col_max(col)
+            && above_floor(a, row.floor, col.floor))
+        {
+          any = true;
+          consider(r, c, a, static_cast<std::int64_t>(cnt - 1) * (col.len - 1));
+        }
+      }
+      if (!any && park) {
+        set_aside(/*is_col=*/false, r);
+      } else if (found && (++searched >= limit || best <= floor_cost)) {
+        return true;
+      }
+      r = next;
     }
     if (found && best <= static_cast<std::int64_t>(cnt) * cnt) {
       return true;
@@ -1122,300 +1261,356 @@ bool BasisLu::markowitz_pick(Index& pr, Index& pc)
   return found;
 }
 
-bool BasisLu::kernel_eliminate(Index pr, Index pc)
+/// One step of the right-looking elimination, on the entry (pr, pc).
+void BasisLu::kernel_eliminate(Index pr, Index pc, bool buckets)
 {
-  const Index q = kernel_find(pc, pr);
-  if (q < 0) {
-    return false;
-  }
-  const double piv = m_kc_val_[q];
-  const bool buckets = !m_bk_head_c_.empty();
+  KernelLine& col_p = m_kcol_[pc];
+  KernelLine& row_p = m_krow_[pr];
+  const double piv = m_kc_val_[kernel_find(col_p, pr)];
+  const Index gr = row_p.id;
   if (buckets) {
     bucket_remove(/*is_col=*/true, pc);
     bucket_remove(/*is_col=*/false, pr);
   }
-  m_row_done_[pr] = 1;
-  m_col_done_[pc] = 1;
-  record_pivot(pr, pc, piv);
-  // L column: the other entries of column pc; pc leaves their rows
-  const Index l_begin = m_l_idx_.size();
+  record_pivot(gr, col_p.id, piv);
+  // L column: the other entries of column pc; pc leaves their rows.  It
+  // is kept in kernel numbering too, and scattered in m_kw_.
+  Index nl = 0;
   double lmax = 0.0;
-  {
-    const Index b = m_kc_start_[pc];
-    for (Index t = 0; t < m_kc_len_[pc]; ++t) {
-      const Index k = m_kc_idx_[b + t];
+  Index* const lrow = m_tmp_idx_.data();
+  double* const lval = m_tmp_val_.data();
+  double* const work = m_kw_.data();
+  if (col_p.len > 1) {
+    for (Index q = col_p.start; q < col_p.start + col_p.len; ++q) {
+      const Index k = m_kc_idx_[q];
       if (k == pr) {
         continue;
       }
-      const double l = m_kc_val_[b + t] / piv;
-      lmax = std::max(lmax, std::abs(l));
-      record_l(k, l);
-      const Index rb = m_kr_start_[k];
-      Index& rl = m_kr_len_[k];
-      for (Index s = 0; s < rl; ++s) {
-        if (m_kr_idx_[rb + s] == pc) {
-          m_kr_idx_[rb + s] = m_kr_idx_[rb + rl - 1];
-          --rl;
-          break;
-        }
+      KernelLine& row = m_krow_[k];
+      Index at = row.start;
+      while (m_kr_idx_[at] != pc) {
+        ++at;
       }
+      m_kr_idx_[at] = m_kr_idx_[row.start + --row.len];
+      const double l = m_kc_val_[q] / piv;
+      if (l == 0.0) {  // cancelled exactly: no elimination in this row
+        if (buckets) {
+          bucket_remove(/*is_col=*/false, k);
+          bucket_insert(/*is_col=*/false, k);
+        }
+        continue;
+      }
+      lmax = std::max(lmax, std::abs(l));
+      m_l_idx_.push_back(row.id);
+      m_l_val_.push_back(l);
+      lrow[nl] = k;
+      lval[nl++] = l;
+      work[k] = l;
     }
-    m_kc_len_[pc] = 0;
+    close_l(gr);
   }
-  const Index l_end = m_l_idx_.size();
+  col_p.len = 0;
+  col_p.cap = 0;
   // U row: the other entries of row pr, each column updated by the L
-  // column (right-looking), fill appended.  The row is copied first: a
-  // fill may compact the row storage, which drops the done row pr.
-  const Index rlen = m_kr_len_[pr];
-  {
-    const Index rb = m_kr_start_[pr];
-    for (Index s = 0; s < rlen; ++s) {
-      m_queue_[s] = m_kr_idx_[rb + s];
-    }
+  // column, fill appended.  The row is copied first when there may be
+  // fill, which may compact the row storage and drop the done row pr.
+  const Index rlen = row_p.len;
+  const Index* slots = m_kr_idx_.data() + row_p.start;
+  if (nl > 0) {
+    std::copy_n(slots, rlen, m_queue_.data());
+    slots = m_queue_.data();
   }
-  m_kr_len_[pr] = 0;
+  row_p.len = 0;
+  row_p.cap = 0;
+  if (rlen > m_ur_idx_.size() - m_ur_end_) {
+    basis_lu_ensure(m_ur_idx_, m_ur_end_ + rlen, m_opts_.storage_headroom);
+    basis_lu_ensure(m_ur_val_, m_ur_end_ + rlen, m_opts_.storage_headroom);
+  }
+  Index* const ur_idx = m_ur_idx_.data();
+  double* const ur_val = m_ur_val_.data();
+  const Index ur_begin = m_ur_end_;
+  Index ur_end = ur_begin;
   double umax = 0.0;
-  m_fwork_ += static_cast<std::int64_t>(rlen) * (1 + l_end - l_begin);
+  m_fwork_ += static_cast<std::int64_t>(rlen) * (1 + nl);
   for (Index s = 0; s < rlen; ++s) {
-    const Index c = m_queue_[s];
+    const Index c = slots[s];
     if (c == pc) {
       continue;
     }
-    m_fwork_ += m_kc_len_[c];
-    // positions of the rows of column c (offsets, checked on use), and
-    // the entry of row pr, in one pass
-    const Index cb = m_kc_start_[c];
-    Index cq = -1;
-    for (Index t = 0; t < m_kc_len_[c]; ++t) {
-      const Index k = m_kc_idx_[cb + t];
-      m_mark_[k] = t;
-      if (k == pr) {
-        cq = cb + t;
+    KernelLine& col = m_kcol_[c];
+    m_fwork_ += col.len;
+    Index* const idx = m_kc_idx_.data() + col.start;
+    double* const val = m_kc_val_.data() + col.start;
+    const Index len = col.len - 1;  // without row pr
+    // The columns are short: whole passes without a branch in them cost
+    // less than loops that stop at the entry they look for.
+    Index at = 0;
+    double mx = 0.0;
+    if (nl <= 1) {
+      // one row to eliminate (or none, k = -1): its entry and that of
+      // row pr, and the largest of the others, in one pass
+      const Index k = nl == 1 ? lrow[0] : -1;
+      Index hit = -1;
+      for (Index t = 0; t <= len; ++t) {
+        const Index i = idx[t];
+        const double a = std::abs(val[t]);
+        at = i == pr ? t : at;
+        hit = i == k ? t : hit;
+        const double other = i == pr || i == k ? 0.0 : a;
+        mx = other > mx ? other : mx;
       }
-    }
-    double uval = 0.0;
-    if (cq >= 0) {
-      uval = m_kc_val_[cq];
-      const Index last = cb + m_kc_len_[c] - 1;
-      m_kc_idx_[cq] = m_kc_idx_[last];
-      m_kc_val_[cq] = m_kc_val_[last];
-      m_mark_[m_kc_idx_[cq]] = cq - cb;
-      --m_kc_len_[c];
-    }
-    m_kc_max_[c] = -1.0;
-    if (uval == 0.0) {
-      continue;
-    }
-    record_u(c, uval);
-    if (l_end == l_begin) {
-      continue;
-    }
-    // what is subtracted in column c is at most lmax · |uval|, and in a
-    // row k at most |l_k| · umax (below): the entry keeps the rounding of
-    // the smaller of the two
-    umax = std::max(umax, std::abs(uval));
-    m_c_floor_[c] = std::max(m_c_floor_[c],
-                             detail::k_pivot_roundoff * lmax * std::abs(uval));
-    for (Index e = l_begin; e < l_end; ++e) {
-      const Index k = m_l_idx_[e];
-      const double delta = -m_l_val_[e] * uval;
-      const Index t = m_mark_[k];
-      if (t >= 0 && t < m_kc_len_[c] && m_kc_idx_[m_kc_start_[c] + t] == k) {
-        m_kc_val_[m_kc_start_[c] + t] += delta;
+      const double uval = val[at];
+      const double ua = std::abs(uval);
+      if (k >= 0) {
+        const double delta = lval[0] * uval;
+        if (hit >= 0) {
+          val[hit] -= delta;
+          mx = std::max(mx, std::abs(val[hit]));
+        }
+        col.floor = std::max(col.floor, detail::k_pivot_roundoff * lmax * ua);
+      }
+      idx[at] = idx[len];
+      val[at] = val[len];
+      col.len = len;
+      col.max = mx;
+      ur_idx[ur_end] = col.id;
+      ur_val[ur_end] = uval;
+      const Index kept = uval != 0.0 ? 1 : 0;
+      ur_end += kept;
+      col.u_len += kept;
+      umax = std::max(umax, ua);
+      if (k >= 0 && hit < 0 && kept != 0) {
+        const double v = -(lval[0] * uval);
+        kernel_append(c, k, v);
+        m_kcol_[c].max = std::max(mx, std::abs(v));
+      }
+    } else {
+      Index hit = 0;
+      for (Index t = 0; t <= len; ++t) {
+        at = idx[t] == pr ? t : at;
+        hit += work[idx[t]] != 0.0 ? 1 : 0;
+      }
+      const double uval = val[at];
+      const double ua = std::abs(uval);
+      idx[at] = idx[len];
+      val[at] = val[len];
+      col.len = len;
+      if (uval == 0.0) {
+        col.max = ua >= col.max ? -1.0 : col.max;
       } else {
-        kernel_col_room(c, 1);
-        const Index at = m_kc_start_[c] + m_kc_len_[c];
-        m_kc_idx_[at] = k;
-        m_kc_val_[at] = delta;
-        m_mark_[k] = m_kc_len_[c]++;
-        kernel_row_room(k, 1);
-        m_kr_idx_[m_kr_start_[k] + m_kr_len_[k]++] = c;
+        ur_idx[ur_end] = col.id;
+        ur_val[ur_end++] = uval;
+        ++col.u_len;
+        umax = std::max(umax, ua);
+        // what is subtracted in column c is at most lmax · |uval|, and in
+        // a row k at most |l_k| · umax (below): the entry keeps the
+        // rounding of the smaller of the two
+        col.floor = std::max(col.floor, detail::k_pivot_roundoff * lmax * ua);
+        for (Index t = 0; t < len; ++t) {
+          const double v = val[t] - (work[idx[t]] * uval);
+          const double a = std::abs(v);
+          val[t] = v;
+          mx = a > mx ? a : mx;
+        }
+        if (hit < nl) {
+          mx = std::max(mx, kernel_fill(c, uval, nl));
+        }
+        m_kcol_[c].max = mx;
       }
     }
-  }
-  for (Index e = l_begin; e < l_end; ++e) {
-    const Index k = m_l_idx_[e];
-    m_r_floor_[k] = std::max(
-        m_r_floor_[k], detail::k_pivot_roundoff * std::abs(m_l_val_[e]) * umax);
-  }
-  if (buckets) {
-    for (Index e = l_begin; e < l_end; ++e) {
-      const Index k = m_l_idx_[e];
-      bucket_remove(/*is_col=*/false, k);
-      bucket_insert(/*is_col=*/false, k, m_kr_len_[k]);
-    }
-    for (Index s = 0; s < rlen; ++s) {
-      const Index c = m_queue_[s];
-      if (c == pc || m_col_done_[c] != 0) {
-        continue;
-      }
+    if (buckets && m_kcol_[c].len != m_kcol_[c].bucket) {
       bucket_remove(/*is_col=*/true, c);
-      bucket_insert(/*is_col=*/true, c, m_kc_len_[c]);
+      bucket_insert(/*is_col=*/true, c);
     }
   }
-  return true;
+  m_ur_start_[gr] = ur_begin;
+  m_ur_len_[gr] = ur_end - ur_begin;
+  m_ur_end_ = ur_end;
+  for (Index e = 0; e < nl; ++e) {
+    const Index k = lrow[e];
+    work[k] = 0.0;
+    KernelLine& row = m_krow_[k];
+    row.floor = std::max(row.floor,
+                         detail::k_pivot_roundoff * std::abs(lval[e]) * umax);
+    if (buckets && row.len != row.bucket) {
+      bucket_remove(/*is_col=*/false, k);
+      bucket_insert(/*is_col=*/false, k);
+    }
+  }
+}
+
+/// A new entry of the kernel, at (row k, column c).
+void BasisLu::kernel_append(Index c, Index k, double v)
+{
+  if (m_kcol_[c].len == m_kcol_[c].cap) {
+    kernel_room(/*is_col=*/true, c);
+  }
+  KernelLine& col = m_kcol_[c];
+  m_kc_idx_[col.start + col.len] = k;
+  m_kc_val_[col.start + col.len++] = v;
+  if (m_krow_[k].len == m_krow_[k].cap) {
+    kernel_room(/*is_col=*/false, k);
+  }
+  KernelLine& row = m_krow_[k];
+  m_kr_idx_[row.start + row.len++] = c;
+}
+
+/// The fill of column c in the step of the L column in m_tmp_*: its rows
+/// that c does not hold yet.  Returns the largest magnitude added.
+double BasisLu::kernel_fill(Index c, double uval, Index nl)
+{
+  const Index stamp = ++m_kstamp_;
+  {
+    const KernelLine& col = m_kcol_[c];
+    for (Index q = col.start; q < col.start + col.len; ++q) {
+      m_kseen_[m_kc_idx_[q]] = stamp;
+    }
+  }
+  double mx = 0.0;
+  for (Index e = 0; e < nl; ++e) {
+    const Index k = m_tmp_idx_[e];
+    if (m_kseen_[k] == stamp) {
+      continue;
+    }
+    const double v = -m_tmp_val_[e] * uval;
+    kernel_append(c, k, v);
+    mx = std::max(mx, std::abs(v));
+  }
+  return mx;
+}
+
+/// The entries the kernel's columns got in its rows of U, added to those
+/// they have in the rows of the singletons.
+void BasisLu::kernel_close() noexcept
+{
+  for (Index c = 0; c < m_kn_; ++c) {
+    m_uc_len_[m_kcol_[c].id] += m_kcol_[c].u_len;
+  }
 }
 
 bool BasisLu::kernel_phase()
 {
-  const Index m = m_m_;
-  Index nk = 0;
-  for (Index j = 0; j < m; ++j) {
-    nk += m_col_done_[j] == 0 ? 1 : 0;
-  }
+  const Index nk = m_m_ - m_np_;
   m_stats_.kernel_dim = nk;
   if (nk == 0) {
     return true;
   }
-  kernel_load(/*all=*/false);
-  basis_lu_assign(m_bk_head_c_, m + 1, Index {-1});
-  basis_lu_assign(m_bk_head_r_, m + 1, Index {-1});
-  // bucket_insert writes both links of a node before any read
-  basis_lu_size(m_bk_next_, 2 * m);
-  basis_lu_size(m_bk_prev_, 2 * m);
-  for (Index k = 0; k < m; ++k) {
-    if (m_col_done_[k] == 0) {
-      bucket_insert(/*is_col=*/true, k, m_kc_len_[k]);
-    }
-    if (m_row_done_[k] == 0) {
-      bucket_insert(/*is_col=*/false, k, m_kr_len_[k]);
-    }
+  kernel_load();
+  basis_lu_assign(m_bk_head_c_, nk + 1, Index {-1});
+  basis_lu_assign(m_bk_head_r_, nk + 1, Index {-1});
+  m_bk_top_ = 0;
+  for (Index k = 0; k < nk; ++k) {
+    bucket_insert(/*is_col=*/true, k);
+    bucket_insert(/*is_col=*/false, k);
   }
-  // all zero between factors: each exit clears the rows it parked
-  basis_lu_size(m_parked_, m);
-#ifndef NDEBUG
-  for (Index k = 0; k < m; ++k) {
-    assert(m_parked_[k] == 0);
-  }
-#endif
   m_parked_list_.clear();
-  const auto unpark = [this]
-  {
-    for (const Index r : m_parked_list_) {
-      m_parked_[r] = 0;
-    }
-    m_parked_list_.clear();
-    m_bk_head_c_.clear();
-  };
   for (Index step = 0; step < nk; ++step) {
     Index pr = -1;
     Index pc = -1;
     bool picked = markowitz_pick(pr, pc);
     if (!picked && !m_parked_list_.empty()) {
-      // the parked rows back into the search, then once more
-      for (const Index r : m_parked_list_) {
-        if (m_parked_[r] != 0 && m_row_done_[r] == 0) {
-          m_parked_[r] = 0;
-          bucket_insert(/*is_col=*/false, r, m_kr_len_[r]);
+      // the lines set aside back into the search, then once more
+      for (const Index k : m_parked_list_) {
+        const bool is_col = k >= 0;
+        const Index at = is_col ? k : -k - 1;
+        const KernelLine& line = is_col ? m_kcol_[at] : m_krow_[at];
+        if (line.bucket < 0 && line.cap > 0) {
+          bucket_insert(is_col, at);
         }
       }
       m_parked_list_.clear();
       picked = markowitz_pick(pr, pc);
     }
-    if (!picked || !kernel_eliminate(pr, pc)) {
-      unpark();
+    if (!picked) {
+      kernel_close();
       return false;
     }
+    kernel_eliminate(pr, pc, /*buckets=*/true);
   }
-  unpark();
+  kernel_close();
   return true;
 }
 
-bool BasisLu::forced_elimination()
+/// The kernel in the pivot order of m_seq_*, no Markowitz search: each
+/// slot keeps its old pivot row when that row is active and its entry
+/// passes the threshold test, else (unless `strict`) the active row of
+/// fewest entries among those that pass (largest |a| on a tie).
+bool BasisLu::kernel_in_order(bool strict)
 {
-  // the whole matrix, eliminated in the given order (no search)
   const Index m = m_m_;
-  const double u = m_opts_.pivot_threshold;
-  kernel_load(/*all=*/true);
-  m_bk_head_c_.clear();
-  for (Index k = 0; k < m; ++k) {
-    const Index r = m_seq_row_[k];
-    const Index s = m_seq_slot_[k];
-    const Index q = kernel_find(s, r);
-    if (q < 0) {
-      return false;
-    }
-    const double a = std::abs(m_kc_val_[q]);
-    if (!above_floor(a, r, s) || a < u * kernel_col_max(s)) {
-      return false;
-    }
-    if (!kernel_eliminate(r, s)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool BasisLu::guided_refactor()
-{
-  // the triangular phase as a fresh factor (cheap, and it finds the
-  // singletons of the new basis, wherever the old order had them)
-  factor_begin();
-  triangular_phase();
-  const Index m = m_m_;
-  Index nk = 0;
-  for (Index j = 0; j < m; ++j) {
-    nk += m_col_done_[j] == 0 ? 1 : 0;
-  }
-  m_stats_.kernel_dim = nk;
-  if (nk == 0) {
+  if (m_np_ == m) {
     return true;
   }
-  // the kernel in the old order of its slots, no Markowitz search: each
-  // slot keeps its old pivot row when that row is active and its entry
-  // passes the threshold test, else the active row of fewest entries
-  // among those that pass (largest |a| on a tie)
-  kernel_load(/*all=*/false);
-  m_bk_head_c_.clear();  // no count buckets: kernel_eliminate skips them
+  // the kernel columns by their slot (m_mark_ ends up by row)
+  const Index nk = kernel_load();
+  basis_lu_ensure(m_slots_, m, m_opts_.storage_headroom);
+  for (Index c = 0; c < nk; ++c) {
+    m_slots_[m_kcol_[c].id] = c;
+  }
+  // An order made for another basis can fill the kernel without bound:
+  // past four times the work of the last factor that chose its own pivots (and
+  // a few passes over the kernel), choosing them again is cheaper.
+  const std::int64_t most =
+      (4 * m_fwork_ref_) + (8 * static_cast<std::int64_t>(m_kc_end_));
   const double u = m_opts_.pivot_threshold;
   for (Index t = 0; t < m; ++t) {
     const Index s = m_seq_slot_[t];
     if (m_col_done_[s] != 0) {
       continue;
     }
-    const double floor = u * kernel_col_max(s);
-    Index pr = -1;
+    const Index c = m_slots_[s];
+    KernelLine& col = m_kcol_[c];
+    const double least = u * kernel_col_max(col);
+    const auto passes = [&](Index q)
     {
-      const Index r = m_seq_row_[t];
-      if (m_row_done_[r] == 0) {
-        const Index q = kernel_find(s, r);
-        if (q >= 0 && std::abs(m_kc_val_[q]) >= floor
-            && above_floor(std::abs(m_kc_val_[q]), r, s))
-        {
-          pr = r;
-        }
+      const double a = std::abs(m_kc_val_[q]);
+      const KernelLine& row = m_krow_[m_kc_idx_[q]];
+      return a >= (row.len == 1 ? k_row_singleton_slack * least : least)
+          && above_floor(a, row.floor, col.floor);
+    };
+    Index pr = -1;
+    if (const Index r = m_seq_row_[t]; m_row_done_[r] == 0) {
+      const Index q = kernel_find(col, m_mark_[r]);
+      if (q >= 0 && passes(q)) {
+        pr = m_mark_[r];
       }
     }
-    if (pr < 0) {
+    if (pr < 0 && !strict) {
       Index best_len = std::numeric_limits<Index>::max();
       double best_abs = 0.0;
-      const Index b = m_kc_start_[s];
-      for (Index e = 0; e < m_kc_len_[s]; ++e) {
-        const Index k = m_kc_idx_[b + e];
-        const double a = std::abs(m_kc_val_[b + e]);
-        if (a < floor || !above_floor(a, k, s)) {
+      for (Index q = col.start; q < col.start + col.len; ++q) {
+        if (!passes(q)) {
           continue;
         }
-        const Index len = m_kr_len_[k];
+        const Index k = m_kc_idx_[q];
+        const double a = std::abs(m_kc_val_[q]);
+        const Index len = m_krow_[k].len;
         if (len < best_len || (len == best_len && a > best_abs)) {
           best_len = len;
           best_abs = a;
           pr = k;
         }
       }
-      m_fwork_ += m_kc_len_[s];
+      m_fwork_ += col.len;
     }
-    if (pr < 0 || !kernel_eliminate(pr, s)) {
+    if (pr < 0) {
       return false;  // no acceptable pivot left: a fresh factor decides
     }
+    if (!strict && m_fwork_ > most) {
+      return false;  // the order no longer fits the basis
+    }
+    kernel_eliminate(pr, c, /*buckets=*/false);
   }
+  kernel_close();
   return true;
 }
 
-bool BasisLu::refactor_gathered()
+Expected<> BasisLu::refactor_in_order(const CscView& a,
+                                      std::span<const Index> basic,
+                                      bool square)
 {
-  const Index m = m_m_;
   // the current pivot sequence, the update moves included
+  const Index m = m_m_;
   basis_lu_ensure(m_seq_row_, m, m_opts_.storage_headroom);
   basis_lu_ensure(m_seq_slot_, m, m_opts_.storage_headroom);
   Index k = 0;
@@ -1426,48 +1621,29 @@ bool BasisLu::refactor_gathered()
       ++k;
     }
   }
-  if (k != m) {
-    return false;
+  assert(k == m);
+  // with `refactor_triangular`, the singletons of the new basis first,
+  // wherever the old order had them; else the whole basis in that order
+  const bool triangular = m_opts_.refactor_triangular;
+  if (auto ok = gather(a, basic, square, /*split=*/triangular); !ok) {
+    return ok;
+  }
+  factor_begin();
+  if (triangular) {
+    column_singletons();
+  }
+  active_lines();
+  if (triangular) {
+    row_singletons();
+    m_stats_.kernel_dim = m - m_np_;
+  }
+  if (!kernel_in_order(/*strict=*/!triangular)) {
+    ++m_stats_.refactor_fallbacks;
+    return factor_new(a, basic, square);
   }
   ++m_stats_.refactors;
-  if (m_opts_.refactor_triangular) {
-    if (!guided_refactor()) {
-      --m_stats_.refactors;
-      return false;
-    }
-    finish_factor();
-    return true;
-  }
-  m_fwork_ = 0;
-  m_fwork_mk_ = 0;
-  m_factored_ = false;
-  m_spike_valid_ = false;
-  m_n_updates_ = 0;
-  m_update_ = m_opts_.update;
-  m_np_ = 0;
-  m_def_slots_.clear();
-  m_def_rows_.clear();
-  m_stats_.rank_deficiency = 0;
-  basis_lu_assign(m_prow_, m, Index {-1});
-  basis_lu_assign(m_pcol_, m, Index {-1});
-  m_order_.resize(m);
-  m_l_start_.clear();
-  m_l_start_.push_back(0);
-  m_l_idx_.clear();
-  m_l_val_.clear();
-  m_l_prow_.clear();
-  basis_lu_assign(m_ur_len_, m, Index {0});
-  basis_lu_assign(m_uc_len_, m, Index {0});  // U column counts (record_u)
-  m_ur_end_ = 0;
-  basis_lu_assign(m_row_done_, m, std::uint8_t {0});
-  basis_lu_assign(m_col_done_, m, std::uint8_t {0});
-  if (!forced_elimination()) {
-    --m_stats_.refactors;
-    return false;
-  }
-  m_stats_.kernel_dim = 0;
   finish_factor();
-  return true;
+  return {};
 }
 
 void BasisLu::finish_factor()
@@ -1684,26 +1860,24 @@ std::size_t BasisLu::memory_bytes() const noexcept
   add(m_col_done_);
   add(m_rcount_);
   add(m_ccount_);
-  add(m_br_start_);
-  add(m_br_idx_);
-  add(m_br_val_);
   add(m_queue_);
-  add(m_kc_start_);
-  add(m_kc_len_);
-  add(m_kc_cap_);
+  add(m_slots_);
+  add(m_rows_);
+  add(m_kcol_);
+  add(m_krow_);
+  add(m_kw_);
+  add(m_kseen_);
+  add(m_kcopy_idx_);
+  add(m_kcopy_val_);
+  add(m_parked_list_);
   add(m_kc_idx_);
   add(m_kc_val_);
-  add(m_kr_start_);
-  add(m_kr_len_);
-  add(m_kr_cap_);
   add(m_kr_idx_);
   add(m_kc_max_);
   add(m_r_floor_);
   add(m_c_floor_);
   add(m_bk_head_c_);
   add(m_bk_head_r_);
-  add(m_bk_next_);
-  add(m_bk_prev_);
   add(m_mark_);
   add(m_wk_);
   add(m_tmp_idx_);
