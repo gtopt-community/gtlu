@@ -178,9 +178,10 @@ enum class SolveMode : std::uint8_t
 struct BasisLuOptions
 {
   /// Kernel threshold u in (0, 1]: a pivot a_ij is acceptable when
-  /// |a_ij| >= u · max_k |a_kj| over its active column (also the row
-  /// singletons of the triangular phase).  0.1 bounds the multipliers by
-  /// 10, the usual simplex choice.
+  /// |a_ij| >= u · max_k |a_kj| over its active column.  0.1 bounds the
+  /// multipliers by 10, the usual simplex choice.  A pivot alone in its
+  /// row changes no other column, so its multipliers add nothing to the
+  /// backward error of the factor: 0.01 u is enough there.
   double pivot_threshold {0.1};
   /// Relative floor of an acceptable pivot: |a_ij| > pivot_tolerance ·
   /// min(max |B(i, :)|, max |B(:, j)|), so that the decision does not

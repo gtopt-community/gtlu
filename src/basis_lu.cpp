@@ -88,6 +88,16 @@ void basis_lu_room(IndexVector<T>& v, Index n, double headroom)
   }
 }
 
+/// A pivot alone in its row is tested against this times the pivot
+/// threshold.  Its step is no elimination: the row of U is the diagonal,
+/// no other column changes, and |L| |U| in its column is the column
+/// itself, so that no multiplier, however large, adds to the backward
+/// error of the factors.  Only updates, which can give the row of U new
+/// entries, are a reason to bound the multipliers at all (at 1000 for the
+/// default threshold).  Fewer rows then wait for the kernel, which gets
+/// up to a fifth smaller on LP bases.
+constexpr double k_row_singleton_slack = 1e-2;
+
 /// `v` sized to exactly n, content left as is (new elements zero): for
 /// arrays whose every element the factor writes before it reads one.
 template<class T>
@@ -900,11 +910,10 @@ void BasisLu::active_lines()
 }
 
 /// The rows with one entry in the active columns, one after the other:
-/// multipliers but no fill; the threshold test keeps the multipliers
-/// bounded by 1 / u.
+/// multipliers but no fill (see `k_row_singleton_slack`).
 void BasisLu::row_singletons()
 {
-  const double u = m_opts_.pivot_threshold;
+  const double u = k_row_singleton_slack * m_opts_.pivot_threshold;
   std::uint8_t* const col_done = m_col_done_.data();
   Index* const queue = m_queue_.data();
   Index* const rcount = m_rcount_.data();
@@ -1194,6 +1203,7 @@ bool BasisLu::markowitz_pick(Index& pr, Index& pc)
   };
   for (Index cnt = 1; cnt <= m_bk_top_; ++cnt) {
     const auto floor_cost = static_cast<std::int64_t>(cnt - 1) * (cnt - 1);
+    const double u_row = cnt == 1 ? k_row_singleton_slack * u : u;
     for (Index c = m_bk_head_c_[cnt]; c >= 0;) {
       KernelLine& col = m_kcol_[c];
       const Index next = col.next;
@@ -1231,7 +1241,7 @@ bool BasisLu::markowitz_pick(Index& pr, Index& pc)
         const Index q = kernel_find(col, r);
         assert(q >= 0);
         const double a = std::abs(m_kc_val_[q]);
-        if (a >= u * kernel_col_max(col)
+        if (a >= u_row * kernel_col_max(col)
             && above_floor(a, row.floor, col.floor))
         {
           any = true;
@@ -1551,7 +1561,8 @@ bool BasisLu::kernel_in_order(bool strict)
     {
       const double a = std::abs(m_kc_val_[q]);
       const KernelLine& row = m_krow_[m_kc_idx_[q]];
-      return a >= least && above_floor(a, row.floor, col.floor);
+      return a >= (row.len == 1 ? k_row_singleton_slack * least : least)
+          && above_floor(a, row.floor, col.floor);
     };
     Index pr = -1;
     if (const Index r = m_seq_row_[t]; m_row_done_[r] == 0) {

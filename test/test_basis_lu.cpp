@@ -2628,4 +2628,77 @@ TEST_CASE("BasisLu: stored zeros and values near the overflow")
   }
 }
 
+TEST_CASE("BasisLu: a small pivot alone in its row costs no accuracy")
+{
+  // column 0 = (p, 1, 1), row 0 has no other entry: for p above a
+  // hundredth of the threshold it is a pivot of the triangular phase, and
+  // B x = b is solved to rounding whatever the multipliers 1 / p
+  for (const double p :
+       {
+           0.5,
+           0.05,
+           2e-3,
+           1e-4,
+           1e-8,
+       })
+  {
+    const std::vector<Index> ptr {
+        0,
+        3,
+        5,
+        7,
+    };
+    const std::vector<Index> idx {
+        0,
+        1,
+        2,
+        1,
+        2,
+        1,
+        2,
+    };
+    const std::vector<double> val {
+        p,
+        1.0,
+        1.0,
+        3.0,
+        1.0,
+        1.0,
+        2.0,
+    };
+    BasisLu lu;
+    REQUIRE(lu.factor(CscView {
+                          .n_rows = 3,
+                          .n_cols = 3,
+                          .col_ptr = ptr,
+                          .row_idx = idx,
+                          .values = val,
+                      })
+                .has_value());
+    CHECK((lu.stats().kernel_dim == 2) == (p > 1e-3));
+    const std::vector<double> x0 {
+        1.0,
+        -2.0,
+        3.0,
+    };
+    std::vector<double> x(3, 0.0);
+    std::vector<double> ax(3, 0.0);
+    for (std::size_t j = 0; j < 3; ++j) {
+      for (Index q = ptr[j]; q < ptr[j + 1]; ++q) {
+        x[ux(idx[ux(q)])] += val[ux(q)] * x0[j];
+      }
+    }
+    const std::vector<double> rhs = x;
+    lu.ftran(std::span<double> {x});
+    for (std::size_t j = 0; j < 3; ++j) {
+      for (Index q = ptr[j]; q < ptr[j + 1]; ++q) {
+        ax[ux(idx[ux(q)])] += val[ux(q)] * x[j];
+      }
+    }
+    for (std::size_t i = 0; i < 3; ++i) {
+      CHECK(std::abs(ax[i] - rhs[i]) <= 1e-13);
+    }
+  }
+}
+
 }  // namespace basis_lu_test
