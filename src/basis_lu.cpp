@@ -201,9 +201,23 @@ std::string_view update_status_name(UpdateStatus s) noexcept
 
 // ------------------------------------------------------------------ gather
 
-bool BasisLu::gather(const CscView& a,
-                     std::span<const Index> basic,
-                     bool square)
+namespace
+{
+
+[[nodiscard]] std::unexpected<Error> basis_lu_malformed()
+{
+  return std::unexpected(Error {
+      .status = Status::invalid,
+      .message = "BasisLu: malformed matrix (col_ptr not monotone or a "
+                 "row index outside [0, m))",
+  });
+}
+
+}  // namespace
+
+Expected<> BasisLu::gather(const CscView& a,
+                           std::span<const Index> basic,
+                           bool square)
 {
   const Index m = square ? a.n_cols : static_cast<Index>(basic.size());
   // A malformed matrix (col_ptr not monotone, a row outside [0, m)) is
@@ -218,20 +232,20 @@ bool BasisLu::gather(const CscView& a,
       const Index e = a.col_ptr[static_cast<std::size_t>(col) + 1];
       if (b < 0 || e < b || std::cmp_greater(e, entries)) {
         m_factored_ = false;
-        return false;
+        return basis_lu_malformed();
       }
       for (Index p = b; p < e; ++p) {
         const Index r = a.row_idx[static_cast<std::size_t>(p)];
         if (r < 0 || r >= m) {
           m_factored_ = false;
-          return false;
+          return basis_lu_malformed();
         }
       }
       nnz += e - b;
     } else {
       if (col - a.n_cols >= m) {
         m_factored_ = false;
-        return false;
+        return basis_lu_malformed();
       }
       nnz += 1;
     }
@@ -254,11 +268,24 @@ bool BasisLu::gather(const CscView& a,
       const auto e = static_cast<std::size_t>(
           a.col_ptr[static_cast<std::size_t>(col) + 1]);
       for (auto p = b; p < e; ++p) {
-        if (a.values[p] != 0.0) {
+        const double v = a.values[p];
+        if (v != 0.0) {
+          const double av = std::abs(v);
+          if (!(av <= std::numeric_limits<double>::max())) {
+            m_factored_ = false;
+            return std::unexpected(Error {
+                .status = Status::invalid_value,
+                .col = MaybeIdx<LuColTag> {LuCol {j}},
+                .message =
+                    std::format("BasisLu: NaN or Inf in B (row {}, slot {})",
+                                a.row_idx[p],
+                                j),
+            });
+          }
           m_b_idx_[q] = a.row_idx[p];
-          m_b_val_[q] = a.values[p];
+          m_b_val_[q] = v;
           ++m_br_start_[a.row_idx[p]];
-          bmax = std::max(bmax, std::abs(a.values[p]));
+          bmax = std::max(bmax, av);
           ++q;
         }
       }
@@ -273,7 +300,7 @@ bool BasisLu::gather(const CscView& a,
   m_b_start_[m] = q;
   m_b_max_ = bmax;
   m_br_ready_ = false;  // m_br_start_ holds the row counts
-  return true;
+  return {};
 }
 
 // ------------------------------------------------------------------ factor
@@ -288,12 +315,8 @@ Expected<> BasisLu::factor(const CscView& b)
         .message = "BasisLu::factor: B must be square, col_ptr n + 1",
     });
   }
-  if (!gather(b, {}, /*square=*/true)) {
-    return std::unexpected(Error {
-        .status = Status::invalid,
-        .message = "BasisLu: malformed matrix (col_ptr not monotone or a "
-                   "row index outside [0, m))",
-    });
+  if (auto ok = gather(b, {}, /*square=*/true); !ok) {
+    return ok;
   }
   return factor_gathered();
 }
@@ -319,12 +342,8 @@ Expected<> BasisLu::factor(const CscView& a, std::span<const Index> basic)
       });
     }
   }
-  if (!gather(a, basic, /*square=*/false)) {
-    return std::unexpected(Error {
-        .status = Status::invalid,
-        .message = "BasisLu: malformed matrix (col_ptr not monotone or a "
-                   "row index outside [0, m))",
-    });
+  if (auto ok = gather(a, basic, /*square=*/false); !ok) {
+    return ok;
   }
   return factor_gathered();
 }
@@ -336,8 +355,8 @@ Expected<> BasisLu::refactor(const CscView& b)
   {
     return factor(b);
   }
-  if (!gather(b, {}, /*square=*/true)) {
-    return factor(b);  // reports the malformed matrix
+  if (auto ok = gather(b, {}, /*square=*/true); !ok) {
+    return ok;
   }
   if (refactor_gathered()) {
     return {};
@@ -358,8 +377,8 @@ Expected<> BasisLu::refactor(const CscView& a, std::span<const Index> basic)
       return factor(a, basic);  // reports the bad index
     }
   }
-  if (!gather(a, basic, /*square=*/false)) {
-    return factor(a, basic);  // reports the malformed matrix
+  if (auto ok = gather(a, basic, /*square=*/false); !ok) {
+    return ok;
   }
   if (refactor_gathered()) {
     return {};

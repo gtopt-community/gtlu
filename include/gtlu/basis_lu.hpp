@@ -383,7 +383,9 @@ public:
     m_cancel_ = cancel_tolerance(opts);
   }
 
-  /// Factors B = the m x m matrix `b` (slot j = column j).
+  /// Factors B = the m x m matrix `b` (slot j = column j).  A malformed
+  /// matrix is refused with `Status::invalid`, a NaN or Inf in B with
+  /// `Status::invalid_value` (`Error::col` the slot).
   [[nodiscard]] Expected<> factor(const CscView& b);
   /// Factors B with column j = column `basic[j]` of [A | I]: basic[j] <
   /// a.n_cols a structural column, else the unit column e_i, i =
@@ -471,10 +473,11 @@ public:
 
 private:
   // ---- factor ----
-  /// false (nothing gathered, not factored): malformed `a`.
-  [[nodiscard]] bool gather(const CscView& a,
-                            std::span<const Index> basic,
-                            bool square);
+  /// An error (malformed `a`, or a value that is not finite) leaves the
+  /// object without a factor.
+  [[nodiscard]] Expected<> gather(const CscView& a,
+                                  std::span<const Index> basic,
+                                  bool square);
   [[nodiscard]] Expected<> factor_gathered();
   [[nodiscard]] bool refactor_gathered();
   void factor_begin();

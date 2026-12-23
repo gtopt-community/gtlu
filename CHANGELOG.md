@@ -33,6 +33,8 @@ follows [Semantic Versioning](https://semver.org/).
 - `BasisLu::last_solve_ok()` is false after an `ftran` / `btran` without
   a factor (none yet, or a failed one); it was true, with the right-hand
   side returned unchanged.
+- `BasisLu::factor` / `refactor` refuse a NaN or Inf in B
+  (`Status::invalid_value`, with the slot) instead of returning ok.
 - `BasisLu::ftran` / `btran` (SparseVec and dense overloads) returned
   without solving, and without any sign, when the vector's size was not
   m: the caller got its right-hand side back as the "solution".  A

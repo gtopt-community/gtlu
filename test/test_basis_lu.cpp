@@ -2227,4 +2227,34 @@ TEST_CASE("BasisLu: a solve without a factor says so")  // NOLINT
   refused(lu);  // the factor failed
 }
 
+TEST_CASE("BasisLu: NaN and Inf in B are refused")  // NOLINT
+{
+  const auto good = random_basis(40, 0.3, 4, 13);
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  for (const double x : {std::numeric_limits<double>::quiet_NaN(), inf, -inf}) {
+    for (const Index slot : {0, 17, 39}) {
+      CAPTURE(x);
+      CAPTURE(slot);
+      auto b = good;
+      b.cols[ux(slot)].vals.back() = x;
+      b.build();
+      BasisLu lu;
+      const auto r = lu.factor(b.view());
+      REQUIRE_FALSE(r.has_value());
+      CHECK(r.error().status == Status::invalid_value);
+      CHECK(r.error().col.has_value());
+      CHECK_FALSE(lu.factored());
+      // a refactor, and back to a good matrix
+      REQUIRE(lu.factor(good.view()).has_value());
+      const auto r2 = lu.refactor(b.view());
+      REQUIRE_FALSE(r2.has_value());
+      CHECK(r2.error().status == Status::invalid_value);
+      CHECK_FALSE(lu.factored());
+      REQUIRE(lu.refactor(good.view()).has_value());
+      std::mt19937 rng(4);  // NOLINT(bugprone-random-generator-seed)
+      CHECK(check_solves(lu, good, 2, rng) <= 1e3 * k_eps);
+    }
+  }
+}
+
 }  // namespace basis_lu_test
