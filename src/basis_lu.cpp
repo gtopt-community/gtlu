@@ -42,6 +42,7 @@
 #include <utility>
 
 #include <gtlu/basis_lu.hpp>
+#include <gtlu/sparse_lu_backend.hpp>
 
 namespace gtlu
 {
@@ -570,11 +571,27 @@ Expected<> BasisLu::factor_gathered()
   return {};
 }
 
+bool BasisLu::data_pivot_ok(Index row, Index slot, double v) const noexcept
+{
+  double rmax = 0.0;
+  for (Index q = m_br_start_[row]; q < m_br_start_[row + 1]; ++q) {
+    rmax = std::max(rmax, std::abs(m_br_val_[q]));
+  }
+  double cmax = 0.0;
+  for (Index q = m_b_start_[slot]; q < m_b_start_[slot + 1]; ++q) {
+    cmax = std::max(cmax, std::abs(m_b_val_[q]));
+  }
+  return std::abs(v) > m_opts_.pivot_tolerance * std::min(rmax, cmax);
+}
+
 void BasisLu::triangular_phase()
 {
   const Index m = m_m_;
   const double u = m_opts_.pivot_threshold;
-  const double tol = m_opts_.pivot_tolerance;
+  // above the floor of the largest entry of B: above that of any line
+  const double floor = m_opts_.pivot_tolerance * m_b_max_;
+  const auto pivot_ok = [&](Index i, Index j, double v)
+  { return std::abs(v) > floor || data_pivot_ok(i, j, v); };
   basis_lu_ensure(m_queue_, m, m_opts_.storage_headroom);
   // column singletons: one entry in the active rows, no multipliers
   Index qn = 0;
@@ -597,7 +614,7 @@ void BasisLu::triangular_phase()
         break;
       }
     }
-    if (i < 0 || !(std::abs(v) > tol)) {
+    if (i < 0 || !pivot_ok(i, j, v)) {
       continue;  // left to the kernel (it fails there: singular)
     }
     record_pivot(i, j, v);
@@ -666,7 +683,7 @@ void BasisLu::triangular_phase()
         cmax = std::max(cmax, std::abs(m_b_val_[q]));
       }
     }
-    if (!(std::abs(v) > tol) || std::abs(v) < u * cmax) {
+    if (std::abs(v) < u * cmax || !pivot_ok(i, j, v)) {
       continue;  // left to the kernel's threshold search
     }
     record_pivot(i, j, v);
@@ -697,6 +714,8 @@ void BasisLu::kernel_load(bool all)
   basis_lu_size(m_kr_len_, m);
   basis_lu_size(m_kr_cap_, m);
   basis_lu_size(m_kc_max_, m);
+  basis_lu_size(m_r_floor_, m);
+  basis_lu_size(m_c_floor_, m);
   // the active entries per line: after the triangular phase its active
   // column / row counts are exact (no pass over B); all = B itself
   if (all) {
@@ -733,12 +752,31 @@ void BasisLu::kernel_load(bool all)
   basis_lu_ensure(m_kr_idx_, (2 * pr) + nnz, m_opts_.storage_headroom);
   m_kc_end_ = pc;
   m_kr_end_ = pr;
+  // the pivot floors start from the whole lines of B (its entries in the
+  // lines pivoted already included): B by row exists unless all is set,
+  // and then the loop below meets every entry
+  const double tol = m_opts_.pivot_tolerance;
+  for (Index i = 0; i < m; ++i) {
+    double rmax = 0.0;
+    if (!all && m_row_done_[i] == 0) {
+      for (Index q = m_br_start_[i]; q < m_br_start_[i + 1]; ++q) {
+        rmax = std::max(rmax, std::abs(m_br_val_[q]));
+      }
+    }
+    m_r_floor_[i] = tol * rmax;
+  }
   for (Index j = 0; j < m; ++j) {
     if (!all && m_col_done_[j] != 0) {
       continue;
     }
+    double cmax = 0.0;
     for (Index q = m_b_start_[j]; q < m_b_start_[j + 1]; ++q) {
       const Index i = m_b_idx_[q];
+      const double a = std::abs(m_b_val_[q]);
+      cmax = std::max(cmax, a);
+      if (all) {
+        m_r_floor_[i] = std::max(m_r_floor_[i], tol * a);
+      }
       if (all || m_row_done_[i] == 0) {
         const Index cq = m_kc_start_[j] + m_kc_len_[j]++;
         m_kc_idx_[cq] = i;
@@ -746,6 +784,7 @@ void BasisLu::kernel_load(bool all)
         m_kr_idx_[m_kr_start_[i] + m_kr_len_[i]++] = j;
       }
     }
+    m_c_floor_[j] = tol * cmax;
   }
 #ifndef NDEBUG
   for (Index k = 0; k < m; ++k) {
@@ -943,7 +982,6 @@ bool BasisLu::markowitz_pick(Index& pr, Index& pc)
 {
   const Index m = m_m_;
   const double u = m_opts_.pivot_threshold;
-  const double tol = m_opts_.pivot_tolerance;
   const Index limit = std::max<Index>(1, m_opts_.search_limit);
   std::int64_t best = std::numeric_limits<std::int64_t>::max();
   double best_abs = 0.0;
@@ -970,8 +1008,8 @@ bool BasisLu::markowitz_pick(Index& pr, Index& pc)
       for (Index t = 0; t < m_kc_len_[c]; ++t) {
         const double v = m_kc_val_[b + t];
         const double a = std::abs(v);
-        if (a > tol && a >= u * cmax) {
-          const Index r = m_kc_idx_[b + t];
+        const Index r = m_kc_idx_[b + t];
+        if (a >= u * cmax && above_floor(a, r, c)) {
           consider(
               r, c, v, static_cast<std::int64_t>(m_kr_len_[r] - 1) * (cnt - 1));
         }
@@ -995,7 +1033,7 @@ bool BasisLu::markowitz_pick(Index& pr, Index& pc)
         }
         const double v = m_kc_val_[q];
         const double a = std::abs(v);
-        if (a > tol && a >= u * kernel_col_max(c)) {
+        if (a >= u * kernel_col_max(c) && above_floor(a, r, c)) {
           any = true;
           consider(
               r, c, v, static_cast<std::int64_t>(cnt - 1) * (m_kc_len_[c] - 1));
@@ -1038,6 +1076,7 @@ bool BasisLu::kernel_eliminate(Index pr, Index pc)
   record_pivot(pr, pc, piv);
   // L column: the other entries of column pc; pc leaves their rows
   const Index l_begin = m_l_idx_.size();
+  double lmax = 0.0;
   {
     const Index b = m_kc_start_[pc];
     for (Index t = 0; t < m_kc_len_[pc]; ++t) {
@@ -1045,7 +1084,9 @@ bool BasisLu::kernel_eliminate(Index pr, Index pc)
       if (k == pr) {
         continue;
       }
-      record_l(k, m_kc_val_[b + t] / piv);
+      const double l = m_kc_val_[b + t] / piv;
+      lmax = std::max(lmax, std::abs(l));
+      record_l(k, l);
       const Index rb = m_kr_start_[k];
       Index& rl = m_kr_len_[k];
       for (Index s = 0; s < rl; ++s) {
@@ -1070,6 +1111,7 @@ bool BasisLu::kernel_eliminate(Index pr, Index pc)
     }
   }
   m_kr_len_[pr] = 0;
+  double umax = 0.0;
   m_fwork_ += static_cast<std::int64_t>(rlen) * (1 + l_end - l_begin);
   for (Index s = 0; s < rlen; ++s) {
     const Index c = m_queue_[s];
@@ -1105,6 +1147,12 @@ bool BasisLu::kernel_eliminate(Index pr, Index pc)
     if (l_end == l_begin) {
       continue;
     }
+    // what is subtracted in column c is at most lmax · |uval|, and in a
+    // row k at most |l_k| · umax (below): the entry keeps the rounding of
+    // the smaller of the two
+    umax = std::max(umax, std::abs(uval));
+    m_c_floor_[c] = std::max(m_c_floor_[c],
+                             detail::k_pivot_roundoff * lmax * std::abs(uval));
     for (Index e = l_begin; e < l_end; ++e) {
       const Index k = m_l_idx_[e];
       const double delta = -m_l_val_[e] * uval;
@@ -1121,6 +1169,11 @@ bool BasisLu::kernel_eliminate(Index pr, Index pc)
         m_kr_idx_[m_kr_start_[k] + m_kr_len_[k]++] = c;
       }
     }
+  }
+  for (Index e = l_begin; e < l_end; ++e) {
+    const Index k = m_l_idx_[e];
+    m_r_floor_[k] = std::max(
+        m_r_floor_[k], detail::k_pivot_roundoff * std::abs(m_l_val_[e]) * umax);
   }
   if (buckets) {
     for (Index e = l_begin; e < l_end; ++e) {
@@ -1210,7 +1263,6 @@ bool BasisLu::forced_elimination()
   // the whole matrix, eliminated in the given order (no search)
   const Index m = m_m_;
   const double u = m_opts_.pivot_threshold;
-  const double tol = m_opts_.pivot_tolerance;
   kernel_load(/*all=*/true);
   m_bk_head_c_.clear();
   for (Index k = 0; k < m; ++k) {
@@ -1221,7 +1273,7 @@ bool BasisLu::forced_elimination()
       return false;
     }
     const double a = std::abs(m_kc_val_[q]);
-    if (!(a > tol) || a < u * kernel_col_max(s)) {
+    if (!above_floor(a, r, s) || a < u * kernel_col_max(s)) {
       return false;
     }
     if (!kernel_eliminate(r, s)) {
@@ -1253,21 +1305,19 @@ bool BasisLu::guided_refactor()
   kernel_load(/*all=*/false);
   m_bk_head_c_.clear();  // no count buckets: kernel_eliminate skips them
   const double u = m_opts_.pivot_threshold;
-  const double tol = m_opts_.pivot_tolerance;
   for (Index t = 0; t < m; ++t) {
     const Index s = m_seq_slot_[t];
     if (m_col_done_[s] != 0) {
       continue;
     }
-    const double cmax = kernel_col_max(s);
-    const double floor = std::max(tol, u * cmax);
+    const double floor = u * kernel_col_max(s);
     Index pr = -1;
     {
       const Index r = m_seq_row_[t];
       if (m_row_done_[r] == 0) {
         const Index q = kernel_find(s, r);
-        if (q >= 0 && std::abs(m_kc_val_[q]) > tol
-            && std::abs(m_kc_val_[q]) >= floor)
+        if (q >= 0 && std::abs(m_kc_val_[q]) >= floor
+            && above_floor(std::abs(m_kc_val_[q]), r, s))
         {
           pr = r;
         }
@@ -1280,7 +1330,7 @@ bool BasisLu::guided_refactor()
       for (Index e = 0; e < m_kc_len_[s]; ++e) {
         const Index k = m_kc_idx_[b + e];
         const double a = std::abs(m_kc_val_[b + e]);
-        if (!(a > tol) || a < floor) {
+        if (a < floor || !above_floor(a, k, s)) {
           continue;
         }
         const Index len = m_kr_len_[k];
@@ -1618,6 +1668,8 @@ std::size_t BasisLu::memory_bytes() const noexcept
   add(m_kr_cap_);
   add(m_kr_idx_);
   add(m_kc_max_);
+  add(m_r_floor_);
+  add(m_c_floor_);
   add(m_bk_head_c_);
   add(m_bk_head_r_);
   add(m_bk_next_);

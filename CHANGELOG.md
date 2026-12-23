@@ -22,6 +22,14 @@ follows [Semantic Versioning](https://semver.org/).
 - A refined `solve_sparse` / `solve_sparse_transpose` whose `out_nz` is
   the storage of `nz` (allowed) lost the positions of the right-hand
   side before it computed the residual, so it rejected its corrections.
+- `BasisLu` judged pivots by an absolute tolerance: singular bases with
+  entries of 1e6 and more were factored on roundoff pivots, and
+  `1e-12 * I` was refused.  `BasisLuOptions::pivot_tolerance` is now
+  relative to the largest entry of the pivot's row and column (the
+  smaller of the two), and a pivot at `1e3 * eps` times the terms
+  subtracted to form it always fails, as in the other factorisations.
+  The updates (Forrest-Tomlin and product form) judge their new pivot in
+  the same way.
 - `BasisLu::ftran` / `btran` (SparseVec and dense overloads) returned
   without solving, and without any sign, when the vector's size was not
   m: the caller got its right-hand side back as the "solution".  A

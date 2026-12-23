@@ -177,7 +177,14 @@ struct BasisLuOptions
   /// singletons of the triangular phase).  0.1 bounds the multipliers by
   /// 10, the usual simplex choice.
   double pivot_threshold {0.1};
-  /// Absolute floor of an acceptable pivot (factor and update).
+  /// Relative floor of an acceptable pivot: |a_ij| > pivot_tolerance ·
+  /// min(max |B(i, :)|, max |B(:, j)|), so that the decision does not
+  /// depend on the units of B, its rows or its columns.  Besides, and
+  /// whatever this option is, a pivot at c · eps times the terms that
+  /// were subtracted to form it (`detail::k_pivot_roundoff`, as every
+  /// other LU here) is what rounding left of a zero, and fails.  An
+  /// update judges its new pivot in the same way, against the pivot row
+  /// of U and the entering column.
   double pivot_tolerance {1e-11};
   /// `refactor`: true runs the triangular (singleton) phase of a fresh
   /// factor first and reuses the old pivot order only for the kernel
@@ -479,6 +486,16 @@ private:
   void kernel_compact_cols();
   void kernel_compact_rows();
   [[nodiscard]] double kernel_col_max(Index c);
+  /// Pivot test of an entry `v` of B that no elimination touched.
+  [[nodiscard]] bool data_pivot_ok(Index row,
+                                   Index slot,
+                                   double v) const noexcept;
+  /// Pivot test of a kernel entry of magnitude `a` (> 0): above the
+  /// floor of its row or of its column, i.e. above the smaller one.
+  [[nodiscard]] bool above_floor(double a, Index row, Index slot) const noexcept
+  {
+    return a > m_c_floor_[slot] || a > m_r_floor_[row];
+  }
   void bucket_insert(bool is_col, Index k, Index cnt) noexcept;
   void bucket_remove(bool is_col, Index k) noexcept;
   [[nodiscard]] bool markowitz_pick(Index& pr, Index& pc);
@@ -598,6 +615,10 @@ private:
   IndexVector<Index> m_kr_start_ {}, m_kr_len_ {}, m_kr_cap_ {};
   IndexVector<Index> m_kr_idx_ {};
   IndexVector<double> m_kc_max_ {};  ///< cached column max, −1 stale
+  /// pivot floors of the kernel's rows / columns: `pivot_tolerance` times
+  /// the largest entry of the row / column in B, raised to c · eps times
+  /// the largest product the elimination subtracted in it
+  IndexVector<double> m_r_floor_ {}, m_c_floor_ {};
   IndexVector<Index> m_bk_head_c_ {}, m_bk_head_r_ {};
   IndexVector<Index> m_bk_next_ {}, m_bk_prev_ {};  ///< cols [0,m), rows [m,2m)
   IndexVector<Index> m_mark_ {};

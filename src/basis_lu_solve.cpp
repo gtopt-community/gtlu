@@ -51,6 +51,7 @@
 #include <utility>
 
 #include <gtlu/basis_lu.hpp>
+#include <gtlu/sparse_lu_backend.hpp>
 
 namespace gtlu
 {
@@ -1441,15 +1442,13 @@ UpdateStatus BasisLu::update_done()
 UpdateStatus BasisLu::update_pf(const SparseVec& x, Index slot)
 {
   const double alpha = x.array[slot];
-  if (!std::isfinite(alpha) || std::abs(alpha) <= m_opts_.pivot_tolerance) {
-    ++m_stats_.unstable_updates;
-    m_stats_.last_update_error = -1.0;
-    return UpdateStatus::unstable;
-  }
+  const Index e0 = m_eta_idx_.size();
+  double xmax = std::abs(alpha);
   const auto add = [&](Index i)
   {
     const double a = x.array[i];
     if (i != slot && a != 0.0) {
+      xmax = std::max(xmax, std::abs(a));
       m_eta_idx_.push_back(i);
       m_eta_val_.push_back(a);
     }
@@ -1462,6 +1461,16 @@ UpdateStatus BasisLu::update_pf(const SparseVec& x, Index slot)
     for (Index t = 0; t < x.count; ++t) {
       add(x.index[t]);
     }
+  }
+  // the pivot against the column it belongs to
+  if (!std::isfinite(alpha)
+      || !(std::abs(alpha) > m_opts_.pivot_tolerance * xmax))
+  {
+    m_eta_idx_.resize(e0);
+    m_eta_val_.resize(e0);
+    ++m_stats_.unstable_updates;
+    m_stats_.last_update_error = -1.0;
+    return UpdateStatus::unstable;
   }
   m_eta_pivot_.push_back(slot);
   m_eta_alpha_.push_back(alpha);
@@ -1610,10 +1619,12 @@ UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
     m_heap_[hn++] = m_pos_[m_prow_[j]];
     std::push_heap(m_heap_.begin(), m_heap_.begin() + hn, std::greater<> {});
   };
+  double row_max = std::abs(d_old);
   {
     const Index b = m_ur_start_[r];
     for (Index t = 0; t < m_ur_len_[r]; ++t) {
       const Index j = m_ur_idx_[b + t];
+      row_max = std::max(row_max, std::abs(m_ur_val_[b + t]));
       m_wk_[j] = m_ur_val_[b + t];
       m_visit_[j] = st;
       heap_push(j);
@@ -1648,16 +1659,27 @@ UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
   // 2. the new diagonal and its check against the FTRAN pivot (the
   //    spike of the entering column is scale times the saved one)
   double d_new = m_spike_.array[r];
+  double term_max = std::abs(d_new);
   for (Index t = 0; t < m_eta_tmp_idx_.size(); ++t) {
-    d_new -= m_eta_tmp_val_[t] * m_spike_.array[m_eta_tmp_idx_[t]];
+    const double term = m_eta_tmp_val_[t] * m_spike_.array[m_eta_tmp_idx_[t]];
+    term_max = std::max(term_max, std::abs(term));
+    d_new -= term;
   }
   d_new *= scale;
+  // its floor, as in the factor: relative to the smaller of its row and
+  // its column, and above the rounding of the terms it is the sum of
+  double col_max = 0.0;
+  for (Index t = 0; t < m_spike_.count; ++t) {
+    col_max = std::max(col_max, std::abs(m_spike_.array[m_spike_.index[t]]));
+  }
+  const double floor = std::max(
+      m_opts_.pivot_tolerance * std::min(row_max, std::abs(scale) * col_max),
+      detail::k_pivot_roundoff * std::abs(scale) * term_max);
   const double expect = alpha * d_old;
   const double err = std::abs(d_new - expect)
       / std::max(std::abs(d_new), std::numeric_limits<double>::min());
   m_stats_.last_update_error = err;
-  if (!std::isfinite(d_new) || !std::isfinite(err)
-      || std::abs(d_new) <= m_opts_.pivot_tolerance
+  if (!std::isfinite(d_new) || !std::isfinite(err) || !(std::abs(d_new) > floor)
       || err > m_opts_.update_tolerance)
   {
     ++m_stats_.unstable_updates;

@@ -2021,4 +2021,176 @@ TEST_CASE("BasisLu: a wrong-size vector is refused, never ignored")  // NOLINT
   }
 }
 
+namespace
+{
+
+/// A full m x m basis of random entries in [-1, 1]; `deficient`: its last
+/// column is a combination of the others, so its rank is m - 1.
+[[nodiscard]] Basis full_basis(Index m, bool deficient, std::mt19937& rng)
+{
+  std::uniform_real_distribution<double> val(-1.0, 1.0);
+  Basis b;
+  b.m = m;
+  std::vector<double> last(ux(m), 0.0);
+  for (Index j = 0; j < m; ++j) {
+    Col c;
+    for (Index i = 0; i < m; ++i) {
+      const double v = val(rng);
+      last[ux(i)] += v * (static_cast<double>(j % 3) - 0.7);
+      c.rows.push_back(i);
+      c.vals.push_back(v);
+    }
+    b.cols.push_back(std::move(c));
+  }
+  if (deficient) {
+    auto& c = b.cols.back();
+    for (Index i = 0; i < m; ++i) {
+      last[ux(i)] -= c.vals[ux(i)] * (static_cast<double>((m - 1) % 3) - 0.7);
+      c.vals[ux(i)] = last[ux(i)];
+    }
+  }
+  b.build();
+  return b;
+}
+
+/// D_r B D_c with the diagonals given.
+void scale_basis(Basis& b,
+                 const std::vector<double>& row,
+                 const std::vector<double>& col)
+{
+  for (Index j = 0; j < b.m; ++j) {
+    auto& c = b.cols[ux(j)];
+    for (std::size_t t = 0; t < c.rows.size(); ++t) {
+      c.vals[t] *= row[ux(c.rows[t])] * col[ux(j)];
+    }
+  }
+  b.build();
+}
+
+}  // namespace
+
+TEST_CASE("BasisLu: singular or not, whatever the units of B")  // NOLINT
+{
+  const Index m = 12;
+  for (const double scale : {1e-12, 1e-6, 1.0, 1e3, 1e6, 1e9, 1e12}) {
+    CAPTURE(scale);
+    std::mt19937 rng(1);  // NOLINT(bugprone-random-generator-seed) reproducible
+    Index accepted = 0;
+    Index refused = 0;
+    for (Index t = 0; t < 100; ++t) {
+      for (const bool deficient : {true, false}) {
+        auto b = full_basis(m, deficient, rng);
+        scale_basis(b,
+                    std::vector<double>(ux(m), scale),
+                    std::vector<double>(ux(m), 1.0));
+        BasisLu lu;
+        const bool ok = lu.factor(b.view()).has_value();
+        accepted += ok && deficient ? 1 : 0;
+        refused += !ok && !deficient ? 1 : 0;
+      }
+    }
+    CHECK(accepted == 0);
+    CHECK(refused == 0);
+    // kappa = 1
+    Basis eye;
+    eye.m = 3;
+    for (Index j = 0; j < 3; ++j) {
+      eye.cols.push_back({.rows = {j}, .vals = {scale}});
+    }
+    eye.build();
+    BasisLu lu;
+    CHECK(lu.factor(eye.view()).has_value());
+  }
+}
+
+TEST_CASE("BasisLu: scaled rows and columns keep their pivots")  // NOLINT
+{
+  // powers of two: the scaled basis has the same rounding as the first
+  std::mt19937 rng(8);  // NOLINT(bugprone-random-generator-seed) reproducible
+  std::uniform_int_distribution<int> expo(-40, 40);
+  for (const bool by_row : {false, true}) {
+    for (const UpdateMethod method :
+         {UpdateMethod::forrest_tomlin, UpdateMethod::product_form})
+    {
+      for (const bool triangular : {true, false}) {
+        CAPTURE(by_row);
+        CAPTURE(static_cast<int>(method));
+        CAPTURE(triangular);
+        auto b = random_basis(80, 0.3, 5, 17);
+        std::vector<double> d(ux(b.m));
+        std::ranges::generate(d, [&] { return std::ldexp(1.0, expo(rng)); });
+        const std::vector<double> one(ux(b.m), 1.0);
+        scale_basis(b, by_row ? d : one, by_row ? one : d);
+        BasisLu lu(BasisLuOptions {
+            .refactor_triangular = triangular,
+            .update = method,
+        });
+        REQUIRE(lu.factor(b.view()).has_value());
+        REQUIRE(lu.refactor(b.view()).has_value());
+      }
+    }
+  }
+}
+
+TEST_CASE("BasisLu: updates of a basis in small or large units")  // NOLINT
+{
+  for (const UpdateMethod method :
+       {UpdateMethod::forrest_tomlin, UpdateMethod::product_form})
+  {
+    for (const double scale : {0x1p-40, 1.0, 0x1p40}) {
+      CAPTURE(static_cast<int>(method));
+      CAPTURE(scale);
+      auto b = random_basis(60, 0.3, 4, 23);
+      scale_basis(b,
+                  std::vector<double>(ux(b.m), scale),
+                  std::vector<double>(ux(b.m), 1.0));
+      // no absolute drop and no fill limit: this test is about the pivots
+      BasisLu lu(BasisLuOptions {
+          .update = method,
+          .update_fill_limit = 1e6,
+          .drop_tolerance = 0.0,
+      });
+      REQUIRE(lu.factor(b.view()).has_value());
+      std::mt19937 rng(6);  // NOLINT(bugprone-random-generator-seed)
+      SparseVec x(b.m);
+      for (Index p = 0; p < 20; ++p) {
+        // slot p: twice its column
+        Col a = b.cols[ux(p)];
+        for (double& v : a.vals) {
+          v *= 2.0;
+        }
+        x.clear();
+        for (std::size_t t = 0; t < a.rows.size(); ++t) {
+          x.push(a.rows[t], a.vals[t]);
+        }
+        lu.ftran(x, /*save_spike=*/true);
+        REQUIRE(lu.update(x, p) == UpdateStatus::ok);
+        b.cols[ux(p)] = std::move(a);
+        b.build();
+      }
+      CHECK(check_solves(lu, b, 4, rng) <= 1e-12);
+      // a column of the basis enters in another slot: singular
+      const Col& dup = b.cols[30];
+      x.clear();
+      for (std::size_t t = 0; t < dup.rows.size(); ++t) {
+        x.push(dup.rows[t], dup.vals[t]);
+      }
+      lu.ftran(x, /*save_spike=*/true);
+      CHECK(lu.update(x, 5) == UpdateStatus::unstable);
+      // the refused update leaves nothing behind for the next one
+      x.clear();
+      for (std::size_t t = 0; t < dup.rows.size(); ++t) {
+        x.push(dup.rows[t], 2.0 * dup.vals[t]);
+      }
+      lu.ftran(x, /*save_spike=*/true);
+      REQUIRE(lu.update(x, 30) == UpdateStatus::ok);
+      for (double& v : b.cols[30].vals) {
+        v *= 2.0;
+      }
+      b.build();
+      CHECK(check_solves(lu, b, 4, rng) <= 1e-12);
+    }
+  }
+}
+
 }  // namespace basis_lu_test
