@@ -216,6 +216,10 @@ struct BasisLuOptions
   /// The update is unstable when its new pivot d differs from the FTRAN
   /// pivot alpha_p · d_old by more than this, relatively:
   /// |d − alpha_p · d_old| > tol · |d|.  The factors stay unchanged.
+  /// A check of the pivot, not a bound on the error of the factors: on a
+  /// basis whose rows differ by many orders of magnitude, Forrest-Tomlin
+  /// updates can lose most digits without failing it.  Scale such a
+  /// basis, or check the residual of a solve and call `factor`.
   double update_tolerance {1e-8};
   /// `refactor_needed` also when the update file (R etas / PF etas)
   /// holds more than `update_fill_limit` · nnz(L + U) entries.

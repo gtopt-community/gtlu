@@ -60,6 +60,14 @@ On `unstable` the factors still describe the old basis.  The caller
 reinverts the new basis.  This is the reinversion trigger a dual simplex
 needs (Koberstein 2005).
 
+`ok` says that the new pivot agrees with alpha_p.  It does not bound the
+error of the updated factors.  On random bases with rows graded over ten
+orders of magnitude, Forrest–Tomlin updates that all answered `ok` left
+backward errors above 1e-3.  No quantity at hand in `update` told them
+apart: the growth of the eliminated row, the cancellation in the new
+pivot and its mismatch were as large on updates that did no harm.  Scale
+the basis, or check a residual now and then and call `factor()`.
+
 ### `factor` or `refactor` at the update limit
 
 Use `factor()` when `update` answers `refactor_needed`.  `refactor()`
@@ -94,6 +102,8 @@ Values at `drop_tolerance` are dropped inside the stages
 cancel to about 1e-17 keep spreading through the later stages; on the
 99k-row path the solves then cost twice the instructions.  The answers
 of the replayed paths have the same backward error with and without it.
+A value still to be divided by its pivot is dropped only when the
+quotient is at the tolerance too.
 
 ## HiGHS-dse: what HFactor provides today
 
@@ -251,7 +261,7 @@ Each fork maps its option strings to `BasisLuOptions`:
 | fork option | `BasisLuOptions` field |
 |---|---|
 | pivot threshold | `pivot_threshold` |
-| pivot tolerance | `pivot_tolerance` |
+| pivot tolerance | `pivot_tolerance` (relative to the row and column of the pivot) |
 | update limit | `update_limit` |
 | update method | `update` |
 | hypersparse switch | `hyper_density`, `hyper_budget` |
