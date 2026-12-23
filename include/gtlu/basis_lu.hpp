@@ -409,6 +409,9 @@ public:
   /// `BasisLuOptions::assert_size_mismatch`).  The same holds for the
   /// dense overloads (the tail past m must be zero).
   ///
+  /// Without a factor (none yet, or the last one failed) nothing is
+  /// solved: v is left unchanged and `last_solve_ok()` is false.
+  ///
   /// `hint` guides the hypersparse / dense switch of the stages (see
   /// `SolveHint`); the default keeps one running density average per
   /// stage shared by every solve.
@@ -418,7 +421,8 @@ public:
   /// Dense right-hand sides (dense sweeps; no index).
   void ftran(std::span<double> v);
   void btran(std::span<double> v);
-  /// False when the last ftran / btran refused its vector (size).
+  /// False when the last ftran / btran solved nothing: a vector of the
+  /// wrong size, or no factor.
   [[nodiscard]] bool last_solve_ok() const noexcept { return m_last_solve_ok_; }
 
   /// Makes the entering column the column of `slot`.  `x` is the result

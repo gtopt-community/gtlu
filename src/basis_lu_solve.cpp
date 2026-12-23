@@ -882,7 +882,7 @@ void BasisLu::refuse_size() noexcept
 
 void BasisLu::ftran(SparseVec& v, bool save_spike, SolveHint hint)
 {
-  m_last_solve_ok_ = true;
+  m_last_solve_ok_ = m_factored_;
   if (!m_factored_) {
     return;
   }
@@ -1300,7 +1300,7 @@ void BasisLu::btran_l(SparseVec& v)
 
 void BasisLu::btran(SparseVec& v, SolveHint hint)
 {
-  m_last_solve_ok_ = true;
+  m_last_solve_ok_ = m_factored_;
   if (!m_factored_) {
     return;
   }
@@ -1350,7 +1350,7 @@ void BasisLu::btran_m(SparseVec& v, SolveHint hint)
 
 void BasisLu::ftran(std::span<double> v)
 {
-  m_last_solve_ok_ = true;
+  m_last_solve_ok_ = m_factored_;
   if (!m_factored_) {
     return;
   }
@@ -1377,7 +1377,7 @@ void BasisLu::ftran(std::span<double> v)
 
 void BasisLu::btran(std::span<double> v)
 {
-  m_last_solve_ok_ = true;
+  m_last_solve_ok_ = m_factored_;
   if (!m_factored_) {
     return;
   }

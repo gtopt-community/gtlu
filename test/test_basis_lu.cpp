@@ -2193,4 +2193,38 @@ TEST_CASE("BasisLu: updates of a basis in small or large units")  // NOLINT
   }
 }
 
+TEST_CASE("BasisLu: a solve without a factor says so")  // NOLINT
+{
+  auto good = random_basis(20, 0.3, 4, 3);
+  auto bad = good;
+  bad.cols[4] = bad.cols[7];
+  bad.build();
+  const auto refused = [&](BasisLu& lu)
+  {
+    const std::vector<double> rhs(ux(good.m), 1.5);
+    SparseVec v(good.m);
+    for (const bool transpose : {false, true}) {
+      CAPTURE(transpose);
+      load(v, rhs);
+      transpose ? lu.btran(v) : lu.ftran(v);
+      CHECK_FALSE(lu.last_solve_ok());
+      CHECK(dense_of(v) == rhs);
+      auto d = rhs;
+      transpose ? lu.btran(std::span<double>(d))
+                : lu.ftran(std::span<double>(d));
+      CHECK_FALSE(lu.last_solve_ok());
+      CHECK(d == rhs);
+    }
+  };
+  BasisLu lu;
+  refused(lu);  // never factored
+  REQUIRE(lu.factor(good.view()).has_value());
+  SparseVec v(good.m);
+  v.push(2, 1.0);
+  lu.ftran(v);
+  CHECK(lu.last_solve_ok());
+  REQUIRE_FALSE(lu.factor(bad.view()).has_value());
+  refused(lu);  // the factor failed
+}
+
 }  // namespace basis_lu_test
