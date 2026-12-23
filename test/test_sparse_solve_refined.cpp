@@ -209,6 +209,65 @@ Rhs sparse_rhs(Index n)
   return r;
 }
 
+/// How a refined sparse solve is called.
+struct Call
+{
+  bool alias {false};  ///< out_nz is the storage of nz
+  bool after_dense {false};  ///< a dense refined solve ran just before
+};
+
+/// Factors of one matrix, refined sparse solves against another one of
+/// the same pattern, `shift` away (0: the matrix factored): the solve
+/// must converge to the new matrix, and report the backward error it
+/// really reached.
+void check_refined(Kind kind, double shift, Call call)
+{
+  const Index n = 600;
+  CAPTURE(static_cast<int>(kind));
+  CAPTURE(shift);
+  auto m = matrix_of(kind, n);
+  auto o = options_of(kind, n);
+  o.refine_max_iter = 30;
+  o.refine_tol = 16.0 * k_eps;
+  const auto sym = analyze(Backend::builtin, m.p, o);
+  REQUIRE(sym.has_value());
+  Numeric num(*sym);
+  REQUIRE(num.factor(m.v).has_value());
+  std::mt19937 rng(3);  // NOLINT(bugprone-random-generator-seed)
+  std::uniform_real_distribution<double> rel(-shift, shift);
+  for (double& a : m.v) {
+    a *= 1.0 + rel(rng);
+  }
+  const auto rhs = sparse_rhs(n);
+  for (const bool tr : {false, true}) {
+    CAPTURE(tr);
+    if (call.after_dense) {
+      std::vector<double> d(ux(n), 1.0);
+      const std::span<const double> v {m.v};
+      REQUIRE((tr ? num.solve_transpose(v, d) : num.solve(v, d)).has_value());
+    }
+    auto x = rhs.b;
+    std::vector<Index> list(ux(n), 0);
+    std::ranges::copy(rhs.nz, list.begin());
+    std::vector<Index> other(ux(n), 0);
+    const auto nz = std::span<const Index>(list).first(rhs.nz.size());
+    const auto out = std::span<Index>(call.alias ? list : other);
+    const auto r = tr ? num.solve_sparse_transpose(m.v, nz, x, out)
+                      : num.solve_sparse(m.v, nz, x, out);
+    REQUIRE(r.has_value());
+    const double berr = true_berr(m, x, rhs.b, tr);
+    CHECK(berr <= 32.0 * k_eps);
+    // both errors are sums of a few rounded terms: equal up to rounding
+    CHECK(std::abs(num.stats().last_berr - berr) <= 16.0 * k_eps);
+    // the list is the support of x
+    std::vector<double> listed(ux(n), 0.0);
+    for (const Index i : out.first(ux(*r))) {
+      listed[ux(i)] = x[ux(i)];
+    }
+    CHECK(listed == x);
+  }
+}
+
 }  // namespace
 
 TEST_CASE("sparse solve: plain, on every kind of factor")  // NOLINT
@@ -242,6 +301,15 @@ TEST_CASE("sparse solve: plain, on every kind of factor")  // NOLINT
         CHECK(*r
               == std::ranges::count_if(x, [](double a) { return a != 0.0; }));
       }
+    }
+  }
+}
+
+TEST_CASE("sparse solve: refinement converges on stale factors")  // NOLINT
+{
+  for (const Kind kind : k_kinds) {
+    for (const double shift : {0.0, 1e-3}) {
+      check_refined(kind, shift, {});
     }
   }
 }

@@ -11,6 +11,10 @@ follows [Semantic Versioning](https://semver.org/).
   the block path (`Options::block_size` / `block_partition`) read the
   scalar factor's empty arrays (undefined behaviour, usually a crash):
   they now run the block solve, as `solve` does.
+- The refined `solve_sparse_transpose` judged x by a wrong residual on
+  threshold factors (the rows of the pivoted matrix read with the
+  caller's indices) and on block factors: the corrections were rejected
+  and the call returned ok on the unrefined x.
 - `BasisLu::ftran` / `btran` (SparseVec and dense overloads) returned
   without solving, and without any sign, when the vector's size was not
   m: the caller got its right-hand side back as the "solution".  A

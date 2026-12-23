@@ -3442,20 +3442,25 @@ double sparse_residual_berr(const BuiltinSymbolic& s,
       }
     }
   } else {
+    // the rows of A listed in x: the row structure is that of P A Q
+    // under threshold pivots, in the caller's indices otherwise
     const auto& rows =
         f.threshold ? f.rows : static_cast<const detail::BuiltinRows&>(s);
     const Index* ap = rows.a_ptr.data();
     const Index* ac = rows.a_col.data();
     const Index* apos = rows.a_pos.data();
+    const Index* pinv = f.threshold ? f.tf.pinv.data() : nullptr;
+    const Index* cq = f.threshold ? s.order.q.data() : nullptr;
     for (const Index i : x_nz) {
       const double xi = x[i];
       const double axi = std::abs(xi);
-      for (Index e = ap[i]; e < ap[i + 1]; ++e) {
-        const Index j = ac[e];
+      const Index k = pinv != nullptr ? pinv[i] : i;
+      for (Index e = ap[k]; e < ap[k + 1]; ++e) {
+        const Index j = cq != nullptr ? cq[ac[e]] : ac[e];
         const double a = v[apos[e]];
+        touch(j);
         r[j] -= a * xi;
         den[j] += std::abs(a) * axi;
-        touch(j);
       }
     }
   }
@@ -3637,23 +3642,35 @@ Expected<Index> Numeric::refined_sparse_solve(std::span<const double> values,
   const double* x = rhs.data();
   const auto x_nz = [&]() -> std::span<const Index>
   { return {support.data(), static_cast<std::size_t>(count)}; };
+  const auto& bs = *static_cast<const BuiltinSymbolic*>(sym.handle());
+  // the block path holds no rows of A, which the sparse transposed
+  // residual reads: the full residual, O(nnz) as its solves
+  const bool no_rows = transpose && !bn->threshold && bs.a_ptr.empty();
   const auto sparse_berr_of = [&]() -> double
   {
-    return sparse_residual_berr(
-        *static_cast<const BuiltinSymbolic*>(sym.handle()),
-        *bn,
-        p,
-        v,
-        x,
-        x_nz(),
-        m_ref_b_.data(),
-        nz,
-        m_ref_r_.data(),
-        m_ref_den_.data(),
-        bn->hs_mark.data(),
-        next_hs_stamp(*bn),
-        bn->hs_stack.data(),
-        transpose);
+    if (no_rows) {
+      return residual_berr(p,
+                           v,
+                           x,
+                           m_ref_b_.data(),
+                           m_ref_r_.data(),
+                           m_ref_den_.data(),
+                           transpose);
+    }
+    return sparse_residual_berr(bs,
+                                *bn,
+                                p,
+                                v,
+                                x,
+                                x_nz(),
+                                m_ref_b_.data(),
+                                nz,
+                                m_ref_r_.data(),
+                                m_ref_den_.data(),
+                                bn->hs_mark.data(),
+                                next_hs_stamp(*bn),
+                                bn->hs_stack.data(),
+                                transpose);
   };
   double best = sparse_berr_of();
   ++m_stats_.refined_solves;
