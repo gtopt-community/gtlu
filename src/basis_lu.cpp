@@ -1672,9 +1672,11 @@ void BasisLu::finish_factor()
   basis_lu_size(m_spos_, m);
   basis_lu_size(m_lcol_, m);
   basis_lu_size(m_lrow_, m);
-  basis_lu_ensure(m_ucol_, m, 1.0);
+  // with room for the position every update appends
+  const Index n_pos = m + std::min(m_opts_.update_limit, m) + 1;
+  m_ucol_.reserve(n_pos);
   m_ucol_.resize(m);
-  basis_lu_ensure(m_urow_, m, 1.0);
+  m_urow_.reserve(n_pos);
   m_urow_.resize(m);
   Index p = 0;
   Index work_u_cols = 0;
@@ -1766,6 +1768,7 @@ void BasisLu::finish_factor()
     const double h = m_opts_.storage_headroom;
     basis_lu_room(m_eta_idx_, m_eta_idx_.size(), h);
     basis_lu_room(m_eta_val_, m_eta_val_.size(), h);
+    basis_lu_room(m_eta_reads_, m_eta_reads_.size(), h);
     basis_lu_room(m_eta_start_, m_eta_start_.size(), h);
     basis_lu_room(m_eta_pivot_, m_eta_pivot_.size(), h);
     basis_lu_room(m_eta_alpha_, m_eta_alpha_.size(), h);
@@ -1783,6 +1786,8 @@ void BasisLu::finish_factor()
   m_eta_pivot_.clear();
   m_eta_idx_.clear();
   m_eta_val_.clear();
+  m_eta_reads_.clear();
+  m_n_read_ = 0;
   m_eta_alpha_.clear();
   m_lu_nnz_ = static_cast<std::int64_t>(lnnz) + unnz + m;
   // work estimate, in units of about 7 instructions (fitted to the
@@ -1809,7 +1814,12 @@ void BasisLu::finish_factor()
   m_cancel_ = cancel_tolerance(m_opts_);
   // solve workspaces: every position the updates may append (more are
   // made room for by the update itself); all zero between the calls
-  size_positions(m + std::min(m_opts_.update_limit, m) + 1);
+  size_positions(n_pos);
+  if (const Index nd = (std::min(m_opts_.update_limit, m) / 64) + 1;
+      m_due_bits_.size() < nd)
+  {
+    m_due_bits_.resize(nd, std::uint64_t {0});
+  }
   m_factored_ = true;
 }
 
@@ -1901,6 +1911,9 @@ std::size_t BasisLu::memory_bytes() const noexcept
   add(m_moved_bits0_);
   add(m_moved_bits1_);
   add(m_moved_to_);
+  add(m_eta_reads_);
+  add(m_eta_head_);
+  add(m_due_bits_);
   add(m_spike_.index);
   add(m_spike_.array);
   return b;

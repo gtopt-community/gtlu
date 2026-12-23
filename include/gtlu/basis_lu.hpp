@@ -329,7 +329,7 @@ struct BasisLuStats
   /// multiply-adds, result entries); the sum of the solves and updates
   /// (spike, eta entries, U edits, compaction) since the last factor.
   /// Calibrated on the instruction counts of replayed simplex paths: per
-  /// unit 6.0-7.7 for factors, 6.1-8.4 for solves.
+  /// unit 6.0-7.7 for factors, 5.8-9.7 for solves.
   std::int64_t factor_work {0};
   std::int64_t last_solve_work {0};
   std::int64_t solve_work_since_factor {0};
@@ -712,6 +712,18 @@ private:
   IndexVector<std::uint64_t> m_eta_bits0_ {}, m_eta_bits1_ {};
   IndexVector<std::uint64_t> m_moved_bits0_ {}, m_moved_bits1_ {};
   IndexVector<Index> m_moved_to_ {};
+  /// the row etas that read a position, as a list from m_eta_head_ (valid
+  /// where the bit above is set), one link per entry of the R file; and
+  /// the updates an FTRAN has still to apply, as bits
+  struct EtaRead
+  {
+    Index eta;
+    Index next;
+  };
+  IndexVector<EtaRead> m_eta_reads_ {};
+  IndexVector<Index> m_eta_head_ {};
+  Index m_n_read_ {0};  ///< positions read by a row eta
+  IndexVector<std::uint64_t> m_due_bits_ {};
   IndexVector<Index> m_eta_tmp_idx_ {};  ///< the eta being built
   IndexVector<double> m_eta_tmp_val_ {};
 
