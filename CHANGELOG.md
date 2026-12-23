@@ -102,6 +102,21 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The static-order LU runs on a flat schedule of one- and two-row nodes
+  (`src/sparse_lu_nodes.hpp`) when at least a quarter of the rows form
+  pairs of equal structure, as the two equations of a bus do.  Pivot
+  tests, refusals and growth statistics are the ones of before; a
+  matrix the schedule's tests do not accept goes to the row kernel.  In
+  a pair the sum of a row of U ends with the entry next to the
+  diagonal, so solutions differ from those of 0.2 in the last bits.
+  The symbolic object grows by the schedule.
+- The column order of `Options::threshold_fallback` is computed by the
+  first factor that falls back, not by `analyze`, and `analyze` searches
+  no matching when the pattern has a full diagonal.
+- Refined solves compute the residual by rows, and the scans for NaN /
+  Inf of a right-hand side and a solution are vectorised.
+- `MultiSolver` keeps its index maps over a refactor in the static order,
+  and `LowRankUpdate` reads only the nonzero rows of U and V.
 - `BasisLu` dense sweeps (FTRAN L / U, BTRAN U^T / L^T): a zero entry of
   the work vector is skipped without a store; the listed axpy writes
   the position unconditionally and advances the list count on a new
