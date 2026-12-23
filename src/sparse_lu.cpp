@@ -3399,7 +3399,8 @@ double full_small_residual_berr(const BuiltinSymbolic& s,
 /// being 0) against `b` (nonzero only on `b_nz`), accumulated only on
 /// the rows touched by `b` and `op(A) x` in the same index order as
 /// `residual_berr` (rows outside the touched set have r_i = den_i = 0).
-/// `r` and `den` must be all zero on entry and are left all zero.
+/// `r` and `den` may hold anything on entry (the dense residual shares
+/// them): a row is cleared when it is first touched.
 double sparse_residual_berr(const BuiltinSymbolic& s,
                             const BuiltinNumeric& f,
                             const Pattern& p,
@@ -3421,12 +3422,14 @@ double sparse_residual_berr(const BuiltinSymbolic& s,
     if (mark[i] != stamp) {
       mark[i] = stamp;
       touched[nt++] = i;
+      r[i] = 0.0;
+      den[i] = 0.0;
     }
   };
   for (const Index i : b_nz) {
+    touch(i);
     r[i] = b[i];
     den[i] = std::abs(b[i]);
-    touch(i);
   }
   if (!transpose) {
     const Index* cp = p.col_ptr.data();
@@ -3436,9 +3439,9 @@ double sparse_residual_berr(const BuiltinSymbolic& s,
       const double axj = std::abs(xj);
       for (Index q = cp[j]; q < cp[j + 1]; ++q) {
         const Index i = ri[q];
+        touch(i);
         r[i] -= v[q] * xj;
         den[i] += std::abs(v[q]) * axj;
-        touch(i);
       }
     }
   } else {
@@ -3470,8 +3473,6 @@ double sparse_residual_berr(const BuiltinSymbolic& s,
     const Index i = touched[t];
     const double ri = std::abs(r[i]);
     const double di = den[i];
-    r[i] = 0.0;
-    den[i] = 0.0;
     if (ri == 0.0 && di == 0.0) {
       continue;
     }
@@ -3704,8 +3705,6 @@ Expected<Index> Numeric::refined_sparse_solve(std::span<const double> values,
         support[count++] = static_cast<Index>(i);
       }
     }
-    std::ranges::fill(m_ref_r_, 0.0);
-    std::ranges::fill(m_ref_den_, 0.0);
     const double berr = sparse_berr_of();
     if (!(berr < best)) {
       std::ranges::copy(m_ref_x_, rhs.begin());

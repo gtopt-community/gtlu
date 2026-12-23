@@ -314,4 +314,13 @@ TEST_CASE("sparse solve: refinement converges on stale factors")  // NOLINT
   }
 }
 
+TEST_CASE("sparse solve: refinement after a dense refined solve")  // NOLINT
+{
+  for (const Kind kind : k_kinds) {
+    for (const double shift : {0.0, 1e-3}) {
+      check_refined(kind, shift, {.after_dense = true});
+    }
+  }
+}
+
 }  // namespace gtlu::sparse_solve_refined_test

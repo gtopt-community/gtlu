@@ -15,6 +15,10 @@ follows [Semantic Versioning](https://semver.org/).
   threshold factors (the rows of the pivoted matrix read with the
   caller's indices) and on block factors: the corrections were rejected
   and the call returned ok on the unrefined x.
+- A refined `solve_sparse` after a refined dense `solve` on the same
+  `Numeric` added the residual left by the latter to its own: the
+  backward error reported was wrong, sometimes low enough to skip a
+  refinement that was needed.
 - `BasisLu::ftran` / `btran` (SparseVec and dense overloads) returned
   without solving, and without any sign, when the vector's size was not
   m: the caller got its right-hand side back as the "solution".  A
