@@ -214,6 +214,11 @@ if(GTLU_BUILD_TESTS)
     target_compile_options(gtlu_sparse_solve_alloc_test PRIVATE ${GTLU_WARNING_FLAGS}
       "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
     add_test(NAME gtlu_sparse_solve_alloc_test COMMAND gtlu_sparse_solve_alloc_test)
+    add_executable(gtlu_dense_solve_alloc_test test/alloc/test_dense_solve_alloc.cpp)
+    target_link_libraries(gtlu_dense_solve_alloc_test PRIVATE gtopt-lu::gtlu)
+    target_compile_options(gtlu_dense_solve_alloc_test PRIVATE ${GTLU_WARNING_FLAGS}
+      "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
+    add_test(NAME gtlu_dense_solve_alloc_test COMMAND gtlu_dense_solve_alloc_test)
   endif()
 
   # the matching module's own tests (standard library only; they replace

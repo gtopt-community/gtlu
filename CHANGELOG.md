@@ -5,6 +5,55 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `BasisLu` solves work by pivot position: the factors are relabelled
+  and laid out in pivot order, and a hypersparse stage takes its pivots
+  in order from a set of bits instead of a depth-first search.  Same API;
+  the dense and the hypersparse sweeps now give the same bits.
+  `hyper_density` is 0.3 (was 0.1) and `hyper_budget` 0.3 (was 0.5), now
+  a share of m.
+- `BasisLu::update` takes its row eta from the last `btran` when that was
+  a BTRAN of the same slot on the current factors, as in a dual simplex
+  iteration, instead of eliminating the row again.
+- `BasisLu` FTRAN applies only the row etas its right-hand side reaches
+  (found from the positions they read) when these are few, instead of
+  the whole update file; the factor keeps room for the updates, so the
+  first update no longer copies the pivot arrays.
+- `BasisLuStats::last_solve_work` and the sums of it are recalibrated
+  to the faster solves (about 0.6 times the former values), so a clock
+  that compares them with `factor_work` refactors less often.
+- `BasisLu::factor` takes about 30 to 50 % fewer cycles on LP bases: the
+  logicals are pivoted and the matrix checked in the passes that gather
+  it, later passes run over the active rows and columns only, and the
+  kernel keeps one record per line in a numbering of its own.
+- `BasisLu`: a pivot alone in its row is tested against a hundredth of
+  `BasisLuOptions::pivot_threshold`: its multipliers add nothing to the
+  backward error of the factor.  Smaller kernels, up to 5 % less fill.
+- `BasisLu::refactor` becomes a `factor` (counted in
+  `refactor_fallbacks`) when the old order costs more than four times
+  the last one.
+- The static-order LU runs on a flat schedule of one- and two-row nodes
+  (`src/sparse_lu_nodes.hpp`) when at least a quarter of the rows form
+  pairs of equal structure, as the two equations of a bus do.  Pivot
+  tests, refusals and growth statistics are the ones of before; a
+  matrix the schedule's tests do not accept goes to the row kernel.  In
+  a pair the sum of a row of U ends with the entry next to the
+  diagonal, so solutions differ from those of 0.2 in the last bits.
+  The symbolic object grows by the schedule.
+- The column order of `Options::threshold_fallback` is computed by the
+  first factor that falls back, not by `analyze`.
+- Transposed solves, one or many right-hand sides, collect the terms of
+  each unknown on a schedule of their own where the factor has the node
+  schedule.  It is built once per `Symbolic`, by the solve that brings
+  the transposed columns asked for to 16; the solves before it, and all
+  of them when there is no memory for it, sweep by rows.  Results are
+  the same bits either way (up to the sign of a zero).
+- Refined solves compute the residual by rows, and the scans for NaN /
+  Inf of a right-hand side and a solution are vectorised.
+- `MultiSolver` keeps its index maps over a refactor in the static order,
+  and `LowRankUpdate` reads only the nonzero rows of U and V.
+
 ## [0.3.0] - 2026-12-23
 
 ### Fixed
@@ -104,52 +153,6 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- `BasisLu` solves work by pivot position: the factors are relabelled
-  and laid out in pivot order, and a hypersparse stage takes its pivots
-  in order from a set of bits instead of a depth-first search.  Same API;
-  the dense and the hypersparse sweeps now give the same bits.
-  `hyper_density` is 0.3 (was 0.1) and `hyper_budget` 0.3 (was 0.5), now
-  a share of m.
-- `BasisLu::update` takes its row eta from the last `btran` when that was
-  a BTRAN of the same slot on the current factors, as in a dual simplex
-  iteration, instead of eliminating the row again.
-- `BasisLu` FTRAN applies only the row etas its right-hand side reaches
-  (found from the positions they read) when these are few, instead of
-  the whole update file; the factor keeps room for the updates, so the
-  first update no longer copies the pivot arrays.
-- `BasisLuStats::last_solve_work` and the sums of it are recalibrated
-  to the faster solves (about 0.6 times the former values), so a clock
-  that compares them with `factor_work` refactors less often.
-- `BasisLu::factor` takes about 30 to 50 % fewer cycles on LP bases: the
-  logicals are pivoted and the matrix checked in the passes that gather
-  it, later passes run over the active rows and columns only, and the
-  kernel keeps one record per line in a numbering of its own.
-- `BasisLu`: a pivot alone in its row is tested against a hundredth of
-  `BasisLuOptions::pivot_threshold`: its multipliers add nothing to the
-  backward error of the factor.  Smaller kernels, up to 5 % less fill.
-- `BasisLu::refactor` becomes a `factor` (counted in
-  `refactor_fallbacks`) when the old order costs more than four times
-  the last one.
-- The static-order LU runs on a flat schedule of one- and two-row nodes
-  (`src/sparse_lu_nodes.hpp`) when at least a quarter of the rows form
-  pairs of equal structure, as the two equations of a bus do.  Pivot
-  tests, refusals and growth statistics are the ones of before; a
-  matrix the schedule's tests do not accept goes to the row kernel.  In
-  a pair the sum of a row of U ends with the entry next to the
-  diagonal, so solutions differ from those of 0.2 in the last bits.
-  The symbolic object grows by the schedule.
-- The column order of `Options::threshold_fallback` is computed by the
-  first factor that falls back, not by `analyze`.
-- Transposed solves, one or many right-hand sides, collect the terms of
-  each unknown on a schedule of their own where the factor has the node
-  schedule.  It is built once per `Symbolic`, by the solve that brings
-  the transposed columns asked for to 16; the solves before it, and all
-  of them when there is no memory for it, sweep by rows.  Results are
-  the same bits either way (up to the sign of a zero).
-- Refined solves compute the residual by rows, and the scans for NaN /
-  Inf of a right-hand side and a solution are vectorised.
-- `MultiSolver` keeps its index maps over a refactor in the static order,
-  and `LowRankUpdate` reads only the nonzero rows of U and V.
 - The maximum matching behind the block triangular form and
   `structural_rank` is a new implementation (Hopcroft-Karp, written from
   the publications; `<gtlu/matching/matching.hpp>`, `docs/matching.md`),

@@ -641,6 +641,112 @@ TEST_CASE("sparse LU threshold: option validation and names")
   CHECK(cache.size() == 2);
 }
 
+TEST_CASE("sparse LU threshold fallback: its order waits for its first use")
+{
+  // The column order of the fallback is made by the first factor that
+  // falls back.  Whatever made the static order fail, the factors are
+  // those of Pivoting::threshold on the same ordering, bit for bit.
+  struct Case
+  {
+    const char* name;
+    Mat m;
+    bool deferred;  // the static structure stands: no order at analyze
+  };
+  const Index n = 40;
+  auto shifted = random_matrix(n, 11, /*permute_rows=*/false);
+  auto dense = std::vector<double>(ux(n) * ux(n), 0.0);
+  for (Index j = 0; j < n; ++j) {
+    for (Index q = shifted.pattern.col_ptr[j];
+         q < shifted.pattern.col_ptr[j + 1];
+         ++q)
+    {
+      dense[(ux(shifted.pattern.row_idx[q]) * ux(n)) + ux(j)] =
+          shifted.values[ux(q)];
+    }
+  }
+  // every row one place down: the static order has diagonal entries that
+  // are structurally zero
+  auto down = std::vector<double>(dense.size(), 0.0);
+  for (Index i = 0; i < n; ++i) {
+    for (Index j = 0; j < n; ++j) {
+      if (i != j) {
+        down[(ux((i + 1) % n) * ux(n)) + ux(j)] =
+            dense[(ux(i) * ux(n)) + ux(j)];
+      }
+    }
+    down[(ux((i + 1) % n) * ux(n)) + ux(i)] = 6.0;
+  }
+  down[0] = 0.0;
+  // a full diagonal in the pattern whose first pivot is no pivot
+  auto tiny = dense;
+  tiny[0] = 1e-30;
+  tiny[1] = 3.0;
+  tiny[ux(n)] = 2.0;
+  // a_11 absent and made by fill alone; its value is then the pivot
+  // -a_10 a_01 / a_00 after a first pivot that fails
+  auto fill = tiny;
+  fill[ux(n) + 1] = 0.0;
+  const std::vector<Case> cases {
+      {.name = "structurally zero diagonal",
+       .m = from_dense(n, std::move(down)),
+       .deferred = false},
+      {.name = "tiny pivot",
+       .m = from_dense(n, std::move(tiny)),
+       .deferred = true},
+      {.name = "diagonal made by fill",
+       .m = from_dense(n, std::move(fill)),
+       .deferred = true},
+  };
+  std::vector<double> xt(ux(n));
+  for (Index i = 0; i < n; ++i) {
+    xt[ux(i)] = 1.0 + (0.25 * (i % 5));
+  }
+  for (const auto& c : cases) {
+    const auto b = times(c.m, xt);
+    for (const auto ord :
+         {
+             Ordering::natural,
+             Ordering::btf,
+             Ordering::btf_md,
+             Ordering::btf_amd,
+         })
+    {
+      CAPTURE(c.name);
+      CAPTURE(std::string {ordering_name(ord)});
+      Options fb;
+      fb.ordering = ord;
+      fb.threshold_fallback = true;
+      Options thr;
+      thr.ordering = ord;
+      thr.pivoting = Pivoting::threshold;
+      auto sym = analyze(Backend::builtin, c.m.pattern, fb);
+      auto ref = analyze(Backend::builtin, c.m.pattern, thr);
+      REQUIRE(sym.has_value());
+      REQUIRE(ref.has_value());
+      const auto bytes = (*sym)->memory_bytes();
+      // two numeric objects on one symbolic: the second finds the order
+      Numeric first(*sym);
+      Numeric second(*sym);
+      Numeric direct(*ref);
+      REQUIRE(first.factor(c.m.values).has_value());
+      CHECK(((*sym)->memory_bytes() > bytes) == c.deferred);
+      REQUIRE(second.factor(c.m.values).has_value());
+      REQUIRE(direct.factor(c.m.values).has_value());
+      CHECK(first.stats().last_threshold_fallback == 1);
+      CHECK(second.stats().last_threshold_fallback == 1);
+      auto x = b;
+      auto y = b;
+      auto z = b;
+      REQUIRE(first.solve(x).has_value());
+      REQUIRE(second.solve(y).has_value());
+      REQUIRE(direct.solve(z).has_value());
+      CHECK(berr_of(c.m, x, b) <= 100.0 * k_eps);
+      CHECK(x == z);
+      CHECK(y == z);
+    }
+  }
+}
+
 TEST_CASE("sparse LU threshold fallback of the static order")
 {
   // the zero-diagonal basis: the static analysis fails, the fallback
