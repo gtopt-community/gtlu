@@ -2701,4 +2701,32 @@ TEST_CASE("BasisLu: a small pivot alone in its row costs no accuracy")
   }
 }
 
+TEST_CASE("BasisLu: refactor on the order of another basis")
+{
+  // same size, nothing else in common: whether the old order is walked to
+  // the end or given up, the factors are those of the new basis
+  Index fallbacks = 0;
+  for (const std::uint32_t seed :
+       {
+           5U,
+           17U,
+           41U,
+           71U,
+       })
+  {
+    CAPTURE(seed);
+    const auto first = random_basis(600, 0.6, 4, seed);
+    const auto second = random_basis(600, 0.2, 5, seed + 1);
+    BasisLu lu;
+    REQUIRE(lu.factor(first.view()).has_value());
+    REQUIRE(lu.refactor(second.view()).has_value());
+    CHECK(lu.stats().refactors + lu.stats().refactor_fallbacks == 1);
+    fallbacks += static_cast<Index>(lu.stats().refactor_fallbacks);
+    // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
+    std::mt19937 rng(seed);
+    CHECK(check_solves(lu, second, 6, rng) <= 1e4 * k_eps);
+  }
+  CHECK(fallbacks > 0);
+}
+
 }  // namespace basis_lu_test
