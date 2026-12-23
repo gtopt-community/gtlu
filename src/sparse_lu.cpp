@@ -362,8 +362,10 @@ struct BuiltinNumeric
   /// `order.q` (column of A -> pivot position) for threshold factors.
   IndexVector<double> hs_x {};
   IndexVector<std::uint32_t> hs_mark {};
+  /// `hs_rhs`: a refined solve's own copy of the caller's `nz`, which
+  /// `out_nz` may overwrite.
   IndexVector<Index> hs_seeds {}, hs_stack {}, hs_iter {}, hs_topo {},
-      hs_qinv {};
+      hs_qinv {}, hs_rhs {};
   /// Transposed sparsity graphs of L and U, built after each scalar
   /// factor / refactor for the reach searches of `solve_sparse` FTRAN:
   /// column j of L lists rows i > j; column j of U lists rows i < j.
@@ -581,6 +583,7 @@ Status builtin_create(  // the sizes come from the symbolic object
       num->hs_stack.resize(s.n);
       num->hs_iter.resize(s.n);
       num->hs_topo.resize(s.n);
+      num->hs_rhs.resize(s.n);
       if (num->threshold_mode || num->fallback) {
         num->hs_qinv.resize(s.n);
       }
@@ -1763,9 +1766,9 @@ std::size_t builtin_numeric_bytes(const void* np) noexcept
             + f.rows.l_col.capacity() + f.rows.u_ptr.capacity()
             + f.rows.u_col.capacity() + f.hs_seeds.capacity()
             + f.hs_stack.capacity() + f.hs_iter.capacity()
-            + f.hs_topo.capacity() + f.hs_qinv.capacity() + f.hs_mark.capacity()
-            + f.lt_ptr.capacity() + f.lt_col.capacity() + f.ut_ptr.capacity()
-            + f.ut_col.capacity()))
+            + f.hs_topo.capacity() + f.hs_qinv.capacity() + f.hs_rhs.capacity()
+            + f.hs_mark.capacity() + f.lt_ptr.capacity() + f.lt_col.capacity()
+            + f.ut_ptr.capacity() + f.ut_col.capacity()))
       + f.blk.capacity() + detail::parallel_rows_bytes(f.par.get())
       + (f.block ? detail::block_numeric_bytes(*f.block) : 0);
 }
@@ -3632,6 +3635,21 @@ Expected<Index> Numeric::refined_sparse_solve(std::span<const double> values,
   const std::span<Index> support =
       out_nz.empty() ? std::span<Index>(bn->hs_seeds.data(), n) : out_nz;
   std::ranges::copy(rhs, m_ref_b_.begin());
+  // the residuals read the positions of b after the solve wrote
+  // `out_nz`, which may be the storage of `nz` (each position once: at
+  // most n)
+  Index nb = 0;
+  {
+    const std::uint32_t stamp = next_hs_stamp(*bn);
+    for (const Index i : nz) {
+      if (bn->hs_mark[i] != stamp) {
+        bn->hs_mark[i] = stamp;
+        bn->hs_rhs[nb++] = i;
+      }
+    }
+  }
+  const std::span<const Index> b_nz {bn->hs_rhs.data(),
+                                     static_cast<std::size_t>(nb)};
   auto first = sparse_solve_impl(nz, rhs, support, transpose);
   if (!first) {
     return first;
@@ -3665,7 +3683,7 @@ Expected<Index> Numeric::refined_sparse_solve(std::span<const double> values,
                                 x,
                                 x_nz(),
                                 m_ref_b_.data(),
-                                nz,
+                                b_nz,
                                 m_ref_r_.data(),
                                 m_ref_den_.data(),
                                 bn->hs_mark.data(),

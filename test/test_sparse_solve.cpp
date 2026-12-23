@@ -23,6 +23,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -195,11 +196,13 @@ void check_sparse_matches_dense(Numeric& num,
 
   auto sp = dense;
   std::vector<Index> nz_copy = nz;
+  // alias: out_nz is the storage of nz
   std::vector<Index> out(ux(m.n), -1);
+  std::ranges::copy(nz, out.begin());
+  const auto listed = std::span<const Index>(out).first(nz.size());
   const auto sr = alias
-      ? (transpose ? num.solve_sparse_transpose(
-                         std::span<const Index>(nz_copy), sp, out)
-                   : num.solve_sparse(std::span<const Index>(nz_copy), sp, out))
+      ? (transpose ? num.solve_sparse_transpose(listed, sp, out)
+                   : num.solve_sparse(listed, sp, out))
       : (transpose ? num.solve_sparse_transpose(nz_copy, sp)
                    : num.solve_sparse(nz_copy, sp));
   REQUIRE(sr.has_value());
@@ -213,7 +216,7 @@ void check_sparse_matches_dense(Numeric& num,
     for (Index k = 0; k < *sr; ++k) {
       CHECK(std::ranges::find(expected_nz, out[ux(k)]) != expected_nz.end());
     }
-    for (Index k = *sr; k < m.n; ++k) {
+    for (Index k = std::max(*sr, static_cast<Index>(nz.size())); k < m.n; ++k) {
       CHECK(out[ux(k)] == -1);
     }
   } else {

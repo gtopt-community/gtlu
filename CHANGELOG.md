@@ -19,6 +19,9 @@ follows [Semantic Versioning](https://semver.org/).
   `Numeric` added the residual left by the latter to its own: the
   backward error reported was wrong, sometimes low enough to skip a
   refinement that was needed.
+- A refined `solve_sparse` / `solve_sparse_transpose` whose `out_nz` is
+  the storage of `nz` (allowed) lost the positions of the right-hand
+  side before it computed the residual, so it rejected its corrections.
 - `BasisLu::ftran` / `btran` (SparseVec and dense overloads) returned
   without solving, and without any sign, when the vector's size was not
   m: the caller got its right-hand side back as the "solution".  A

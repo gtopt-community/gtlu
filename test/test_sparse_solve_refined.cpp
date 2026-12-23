@@ -323,4 +323,16 @@ TEST_CASE("sparse solve: refinement after a dense refined solve")  // NOLINT
   }
 }
 
+TEST_CASE(
+    "sparse solve: refinement with out_nz on the storage of nz")  // NOLINT
+{
+  for (const Kind kind : k_kinds) {
+    for (const double shift : {0.0, 1e-3}) {
+      for (const bool after_dense : {false, true}) {
+        check_refined(kind, shift, {.alias = true, .after_dense = after_dense});
+      }
+    }
+  }
+}
+
 }  // namespace gtlu::sparse_solve_refined_test
