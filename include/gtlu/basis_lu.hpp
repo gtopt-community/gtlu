@@ -557,6 +557,8 @@ private:
   [[nodiscard]] bool markowitz_pick(Index& pr, Index& pc);
   void record_pivot(Index row, Index slot, double d);
   void close_l(Index row);
+  /// The recorded pivots, L and U to the pivot-ordered factors of the
+  /// solves; nothing on a factor already finished.
   void finish_factor();
   /// Back to the state of a new object (options and statistics stay):
   /// after an exception, some workspaces are of the old size and some of

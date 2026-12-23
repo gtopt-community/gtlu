@@ -1648,6 +1648,13 @@ Expected<> BasisLu::refactor_in_order(const CscView& a,
 
 void BasisLu::finish_factor()
 {
+  // Once per factor: the recorded rows of L and slots of U are rewritten
+  // below as pivot positions, in place, and a second pass would take
+  // positions for rows and slots.  `gather`, where every factor starts,
+  // clears the flag.
+  if (m_factored_) {
+    return;
+  }
   const Index m = m_m_;
   // close the last L column
   if (m_np_ > 0) {
