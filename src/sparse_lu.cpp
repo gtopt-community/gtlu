@@ -1721,14 +1721,13 @@ Status builtin_solve_sparse(const BuiltinSymbolic& s,
     row_factors(s, f);
     const Index* prow = f.threshold ? f.tf.prow.data() : nullptr;
     const Index* q = f.threshold ? s.order.q.data() : nullptr;
-    const Index* in_inv = f.threshold
-        ? (transpose ? f.hs_qinv.data() : f.tf.pinv.data())
-        : nullptr;
+    const Index* const pos_in = transpose ? f.hs_qinv.data() : f.tf.pinv.data();
+    const Index* in_inv = f.threshold ? pos_in : nullptr;
     const Index* out_perm = transpose ? prow : q;
-    const double* in_scale =
-        f.scaled ? (transpose ? f.cs.data() : f.rs.data()) : nullptr;
-    const double* out_scale =
-        f.scaled ? (transpose ? f.rs.data() : f.cs.data()) : nullptr;
+    const auto& scale_in = transpose ? f.cs : f.rs;
+    const auto& scale_out = transpose ? f.rs : f.cs;
+    const double* in_scale = f.scaled ? scale_in.data() : nullptr;
+    const double* out_scale = f.scaled ? scale_out.data() : nullptr;
     const Index* l_ptr = rows.l_ptr.data();
     const Index* l_col = rows.l_col.data();
     const Index* u_ptr = rows.u_ptr.data();
@@ -1751,7 +1750,7 @@ Status builtin_solve_sparse(const BuiltinSymbolic& s,
       b[r] = 0.0;
     }
 
-    auto write_dense = [&]() noexcept
+    const auto write_dense = [&] noexcept
     {
       bool finite = true;
       Index count = 0;
@@ -3566,7 +3565,7 @@ double row_residual_berr(const detail::BuiltinRows& s,
 [[nodiscard]] bool factor_healthy_for_skip(const BuiltinNumeric* f) noexcept
 {
   return f != nullptr && f->nblocks == 0
-      && !(f->block != nullptr && !f->threshold) && f->growth >= 0.0
+      && (f->block == nullptr || f->threshold) && f->growth >= 0.0
       && f->growth <= 10.0 && f->pivot_ratio >= 1e-6;
 }
 
@@ -3598,7 +3597,7 @@ double full_small_residual_berr(const BuiltinSymbolic& s,
     const Index* cp = p.col_ptr.data();
     const Index* ri = p.row_idx.data();
     for (Index t = 0; t < ns; ++t) {
-      const Index j =
+      const auto j =
           static_cast<Index>((static_cast<std::int64_t>(t) * n) / ns);
       double acc = b[j];
       double mag = std::abs(b[j]);
@@ -3628,7 +3627,7 @@ double full_small_residual_berr(const BuiltinSymbolic& s,
     const Index* prow = f.threshold ? f.tf.prow.data() : nullptr;
     const Index* q = f.threshold ? s.order.q.data() : nullptr;
     for (Index t = 0; t < ns; ++t) {
-      const Index k =
+      const auto k =
           static_cast<Index>((static_cast<std::int64_t>(t) * n) / ns);
       const Index r_orig = prow != nullptr ? prow[k] : k;
       double acc = b[r_orig];
@@ -3679,7 +3678,7 @@ double sparse_residual_berr(const BuiltinSymbolic& s,
                             const bool transpose) noexcept
 {
   Index nt = 0;
-  auto touch = [&](Index i) noexcept
+  const auto touch = [&](Index i) noexcept
   {
     if (mark[i] != stamp) {
       mark[i] = stamp;
@@ -3918,13 +3917,13 @@ Expected<Index> Numeric::refined_sparse_solve(std::span<const double> values,
   const double tol = sym.options().refine_tol;
   const double* v = values.data();
   const double* x = rhs.data();
-  const auto x_nz = [&]() -> std::span<const Index>
+  const auto x_nz = [&] -> std::span<const Index>
   { return {support.data(), static_cast<std::size_t>(count)}; };
   const auto& bs = *static_cast<const BuiltinSymbolic*>(sym.handle());
   // the block path holds no rows of A, which the sparse transposed
   // residual reads: the full residual, O(nnz) as its solves
   const bool no_rows = transpose && !bn->threshold && bs.a_ptr.empty();
-  const auto sparse_berr_of = [&]() -> double
+  const auto sparse_berr_of = [&] -> double
   {
     if (no_rows) {
       return residual_berr(p,
