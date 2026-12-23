@@ -5,6 +5,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Fixed
 
 - `Numeric::solve_sparse` / `solve_sparse_transpose` on the factors of
