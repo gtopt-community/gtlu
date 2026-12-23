@@ -7,7 +7,7 @@ near-duplicate rule of the literature corpus.
         [--jobs N] [--max-nnz-kappa 3000000]
 
 Per matrix: n, nnz, pattern / value symmetry, zero diagonal count,
-structural rank, number of BTF blocks (maximum transversal + strongly
+structural rank, number of BTF blocks (maximum matching + strongly
 connected components) and the largest block, diagonal dominance (share
 of rows), dense columns, kappa_1 estimate (SuperLU + Hager-Higham via
 scipy onenormest) and the element growth max|U| / max|A| of GEPP
@@ -38,64 +38,32 @@ def read(path: str) -> sp.csc_matrix:
     return sp.csc_matrix(a, dtype=float)
 
 
-def max_transversal(a: sp.csc_matrix) -> np.ndarray:
-    """MC21 (Duff 1981): row matched to each column, -1 when unmatched.
-    Cheap assignment, then depth-first augmenting paths with look-ahead
-    (scipy's Hopcroft-Karp stalls on some circuit / chemical matrices)."""
-    n = a.shape[1]
-    ptr, idx = a.indptr, a.indices
-    row_of = np.full(n, -1, dtype=np.int64)  # column -> row
-    col_of = np.full(a.shape[0], -1, dtype=np.int64)  # row -> column
-    cheap = ptr[:-1].copy()  # look-ahead position per column
-    visited = np.full(n, -1, dtype=np.int64)
-    for j0 in range(n):
-        # depth-first search for an augmenting path from column j0
-        stack = [j0]
-        pos = {j0: ptr[j0]}
-        visited[j0] = j0
-        found = -1
-        while stack:
-            j = stack[-1]
-            # look-ahead: a free row in column j
-            q = cheap[j]
-            while q < ptr[j + 1] and col_of[idx[q]] >= 0:
-                q += 1
-            cheap[j] = q
-            if q < ptr[j + 1]:
-                found = int(idx[q])
-                cheap[j] = q + 1
-                break
-            # else go deeper through a matched row
-            q = pos[j]
-            pushed = False
-            while q < ptr[j + 1]:
-                jj = int(col_of[idx[q]])
-                q += 1
-                if visited[jj] != j0:
-                    pos[j] = q
-                    visited[jj] = j0
-                    pos[jj] = ptr[jj]
-                    stack.append(jj)
-                    pushed = True
-                    break
-            if not pushed:
-                pos[j] = q
-                stack.pop()
-        if found < 0:
-            continue
-        # augment along the stack
-        r = found
-        for j in reversed(stack):
-            prev = int(row_of[j])
-            row_of[j] = r
-            col_of[r] = j
-            r = prev
+def matched_rows(a: sp.csc_matrix) -> np.ndarray:
+    """The row matched to each column by a maximum matching, -1 if none.
+
+    A unit-capacity maximum flow source -> columns -> rows -> sink with
+    scipy's Dinic: `maximum_bipartite_matching` runs for minutes on some
+    of the corpus (Hamrle2, hydr1, av41092, cont-201)."""
+    m, n = a.shape
+    entries = sp.coo_matrix(a)
+    cols, rows = np.arange(n), n + np.arange(m)
+    source, sink = n + m, n + m + 1
+    tail = np.concatenate([np.full(n, source), entries.col, rows])
+    head = np.concatenate([cols, n + entries.row, np.full(m, sink)])
+    arcs = sp.csr_matrix(
+        (np.ones(tail.size, dtype=np.int32), (tail, head)), shape=(sink + 1, sink + 1)
+    )
+    flow = csg.maximum_flow(arcs, source, sink, method="dinic").flow
+    used = sp.coo_matrix(flow[:n, n : n + m])
+    pairs = used.data > 0
+    row_of = np.full(n, -1, dtype=np.int64)
+    row_of[used.row[pairs]] = used.col[pairs]
     return row_of
 
 
 def btf(a: sp.csc_matrix) -> tuple[int, int, int]:
     """(structural rank, #BTF blocks, largest block) of a square matrix."""
-    match = max_transversal(sp.csc_matrix(a))
+    match = matched_rows(a)
     n = a.shape[0]
     srank = int((match >= 0).sum())
     if srank < n:
