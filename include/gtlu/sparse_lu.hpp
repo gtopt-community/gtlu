@@ -325,7 +325,7 @@ enum class Pivoting : std::uint8_t
 enum class Ordering : std::uint8_t
 {
   natural,  ///< the caller's column order, diagonal preferred
-  /// block triangular form: a maximum transversal (zero-free diagonal)
+  /// block triangular form: a maximum matching (zero-free diagonal)
   /// and Tarjan's strongly connected components, the blocks in upper
   /// block-triangular order and the matched row preferred.  A nearly
   /// triangular matrix (an LP basis) becomes 1x1 blocks with no fill.
@@ -664,11 +664,11 @@ private:
 
 using SymbolicPtr = std::shared_ptr<const Symbolic>;
 
-/// The structural rank of a pattern: the size of a maximum transversal
-/// (a maximum matching of rows to columns over the entries, explicit
-/// zeros included), and the rows / columns no maximum matching covers
-/// (ascending; one maximum matching's, so a valid diagnosis: no value
-/// can make A nonsingular while those stay as they are).
+/// The structural rank of a pattern: the size of a maximum matching of
+/// rows to columns over the entries (explicit zeros included), and the rows /
+/// columns no maximum matching covers (ascending; one maximum matching's, so a
+/// valid diagnosis: no value can make A nonsingular while those stay as they
+/// are).
 struct StructuralRank
 {
   Index rank {0};
@@ -676,9 +676,9 @@ struct StructuralRank
   std::vector<Index> unmatched_cols {};
 };
 
-/// The structural rank of `p` (Duff's MC21: depth-first augmenting
-/// paths with the cheap-assignment lookahead; O(nnz) when the diagonal
-/// is full, O(n·nnz) at worst).  `p` must be well formed (see `analyze`).
+/// The structural rank of `p` (Hopcroft-Karp, <gtlu/matching/matching.hpp>:
+/// O(nnz) when the diagonal is full, O((n + nnz) sqrt(n)) at worst).  `p`
+/// must be well formed (see `analyze`).
 [[nodiscard]] StructuralRank structural_rank(const Pattern& p);
 
 /// Analyse `pattern` with `backend`.  `invalid` for a malformed pattern

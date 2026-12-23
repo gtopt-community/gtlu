@@ -117,13 +117,13 @@ struct ColumnOrder
   Index largest_block {0};
 };
 /// `natural`: q = identity, the diagonal preferred.  `btf`: a maximum
-/// transversal (augmenting paths, Duff's MC21 with a cheap-assignment
-/// look-ahead) and Tarjan's strongly connected components of the matched
-/// graph, ordered upper block triangular, the matched row preferred.
-/// `singular` with `index` an unmatched column when the pattern is
-/// structurally singular.  `btf_md` adds the minimum-degree order inside
-/// the blocks, `btf_amd` the approximate minimum-degree order.  O(n + nnz) for
-/// natural; the transversal is O(n · nnz) worst case, near O(nnz) in practice.
+/// matching (<gtlu/matching/matching.hpp>) and Tarjan's strongly connected
+/// components of the matched graph, ordered upper block triangular, the matched
+/// row preferred. `singular` with `index` an unmatched column when the pattern
+/// is structurally singular.  `btf_md` adds the minimum-degree order inside the
+/// blocks, `btf_amd` the approximate minimum-degree order.  O(n + nnz) for
+/// natural; the matching is O((n + nnz) sqrt(n)) at worst, O(nnz) when the
+/// diagonal is full.
 [[nodiscard]] Status column_order(const Pattern& p,
                                   Ordering ordering,
                                   ColumnOrder& out,

@@ -102,6 +102,19 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The maximum matching behind the block triangular form and
+  `structural_rank` is a new implementation (Hopcroft-Karp, written from
+  the publications; `<gtlu/matching/matching.hpp>`, `docs/matching.md`),
+  which replaces both depth-first ones.  Rank and block triangular form
+  (number and sizes of the blocks) do not depend on the matching and are
+  unchanged.  A pattern with a full diagonal is now always matched to its
+  diagonal.  Otherwise another maximum matching may be chosen, so the
+  preferred pivots, the order inside the blocks, the fill and, for a
+  structurally singular pattern, the unmatched rows and columns that are
+  named (`StructuralRank`, `Error::col`, the message of `analyze`) may
+  differ from those of earlier versions.  A malformed pattern given to
+  `structural_rank`, which `analyze` refuses, gives rank 0 with every row
+  and column unmatched; it was undefined.
 - `BasisLu` dense sweeps (FTRAN L / U, BTRAN U^T / L^T): a zero entry of
   the work vector is skipped without a store; the listed axpy writes
   the position unconditionally and advances the list count on a new

@@ -31,6 +31,7 @@
 
 #include <gtlu/condition.hpp>
 #include <gtlu/executor.hpp>
+#include <gtlu/matching/matching.hpp>
 #include <gtlu/sparse_lu.hpp>
 #include <gtlu/sparse_lu_backend.hpp>
 
@@ -2533,82 +2534,24 @@ std::size_t Symbolic::memory_bytes() const noexcept
 
 StructuralRank structural_rank(const Pattern& p)
 {
-  // MC21 (Duff 1981): an augmenting path from every column, depth
-  // first, each column first trying a cheap unmatched row (the
-  // lookahead: its pointer only moves forward over the whole run), each
-  // column visited once per search
-  const auto n = static_cast<std::size_t>(std::max<Index>(p.n, 0));
-  const Index* cp = p.col_ptr.data();
-  const Index* ri = p.row_idx.data();
-  std::vector<Index> row_of_col(n, -1);
-  std::vector<Index> col_of_row(n, -1);
-  std::vector<Index> cheap(p.col_ptr.begin(),
-                           p.col_ptr.begin() + static_cast<std::ptrdiff_t>(n));
-  std::vector<Index> seen(n, -1);
-  std::vector<Index> js(n, 0);  // DFS stack: column
-  std::vector<Index> is(n, 0);  // the row taken at that level
-  std::vector<Index> ps(n, 0);  // resume point in the column
-  Index rank = 0;
+  const auto matched = matching::maximum_matching(matching::Pattern<Index> {
+      .rows = p.n,
+      .cols = p.n,
+      .col_ptr = p.col_ptr.std(),
+      .row_idx = p.row_idx.std(),
+  });
+  StructuralRank out {.rank = matched.cardinality};
+  // malformed (excluded by the contract): nothing is matched
+  const auto alone = [&](const std::vector<Index>& partner, Index k)
+  {
+    return !matched.ok()
+        || partner[static_cast<std::size_t>(k)] == matching::unmatched;
+  };
   for (Index k = 0; k < p.n; ++k) {
-    std::size_t head = 0;
-    js[0] = k;
-    bool found = false;
-    bool alive = true;
-    while (alive) {
-      const auto j = static_cast<std::size_t>(js[head]);
-      if (seen[j] != k) {
-        seen[j] = k;
-        Index t = cheap[j];
-        for (; t < cp[j + 1]; ++t) {
-          if (col_of_row[static_cast<std::size_t>(ri[t])] < 0) {
-            found = true;
-            is[head] = ri[t];
-            ++t;
-            break;
-          }
-        }
-        cheap[j] = t;
-        if (found) {
-          break;
-        }
-        ps[head] = cp[j];
-      }
-      bool pushed = false;
-      for (Index t = ps[head]; t < cp[j + 1]; ++t) {
-        const Index jj = col_of_row[static_cast<std::size_t>(ri[t])];
-        if (jj < 0 || seen[static_cast<std::size_t>(jj)] == k) {
-          continue;
-        }
-        ps[head] = t + 1;
-        is[head] = ri[t];
-        js[++head] = jj;
-        pushed = true;
-        break;
-      }
-      if (!pushed) {
-        if (head == 0) {
-          alive = false;
-        } else {
-          --head;
-        }
-      }
-    }
-    if (!found) {
-      continue;
-    }
-    for (std::size_t h = head + 1; h-- > 0;) {
-      const auto row = static_cast<std::size_t>(is[h]);
-      col_of_row[row] = js[h];
-      row_of_col[static_cast<std::size_t>(js[h])] = is[h];
-    }
-    ++rank;
-  }
-  StructuralRank out {.rank = rank};
-  for (Index k = 0; k < p.n; ++k) {
-    if (col_of_row[static_cast<std::size_t>(k)] < 0) {
+    if (alone(matched.col_of_row, k)) {
       out.unmatched_rows.push_back(k);
     }
-    if (row_of_col[static_cast<std::size_t>(k)] < 0) {
+    if (alone(matched.row_of_col, k)) {
       out.unmatched_cols.push_back(k);
     }
   }
