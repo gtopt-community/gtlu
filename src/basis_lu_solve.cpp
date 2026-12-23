@@ -984,9 +984,9 @@ void BasisLu::btran_u() noexcept
   const UNode* node = m_urow_.data();
   const Index* idx = m_ur_idx_.data();
   const double* val = m_ur_val_.data();
-  const double k = m_cancel_;
   // y of U^T y = e_o is the row eta of an update at o (update_ft): kept
   const bool keep = m_row_slot_ >= 0;
+  const double k = keep ? 0.0 : m_cancel_;
   Index* ri = m_row_idx_.data();
   double* rv = m_row_val_.data();
   std::int64_t flops = 0;
@@ -1156,14 +1156,13 @@ void BasisLu::btran_m(SparseVec& v, SolveHint hint)
     btran_pf(v);
   }
   // a unit right-hand side, as for the leaving row: the row eta of an
-  // update at its slot is -d_o times the result of the U stage, whose
-  // drops are therefore judged after that factor too
+  // update at its slot is -d_o times the result of the U stage.  That
+  // stage then drops nothing but zeros, as the elimination of the row:
+  // drops in the etas add up over the updates
   m_row_slot_ = ft && v.count == 1 ? v.index[0] : -1;
   const double drop = m_drop_;
   if (m_row_slot_ >= 0) {
-    const double y = std::abs(v.array[m_row_slot_]);
-    m_drop_ *= std::min(1.0, y)
-        / std::max(1.0, std::abs(m_ucol_[m_spos_[m_row_slot_]].diag));
+    m_drop_ = 0.0;
   }
   load(v, m_spos_);
   btran_u();
