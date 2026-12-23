@@ -441,7 +441,7 @@ void BasisLu::record_pivot(Index row, Index slot, double d)
     const Index prev = m_order_[m_np_ - 1];
     const Index l_end = m_l_idx_.size();
     if (l_end > m_l_start_.back()) {
-      m_l_of_row_[prev] = m_l_prow_.push_back(prev);
+      m_l_prow_.push_back(prev);
       m_l_start_.push_back(l_end);
     }
   }
@@ -507,7 +507,6 @@ void BasisLu::factor_begin()
   basis_lu_size(m_diag_, m);
   basis_lu_size(m_pos_, m);
   basis_lu_size(m_ur_start_, m);
-  basis_lu_size(m_ur_cap_, m);  // finish_factor
   basis_lu_size(m_rcount_, m);  // triangular_phase
   basis_lu_size(m_ccount_, m);
   m_order_.reserve(m + m_opts_.update_limit + 1);
@@ -517,7 +516,6 @@ void BasisLu::factor_begin()
   m_l_idx_.clear();
   m_l_val_.clear();
   m_l_prow_.clear();
-  basis_lu_size(m_l_of_row_, m);
   basis_lu_size(m_ur_len_, m);
   basis_lu_size(m_uc_len_, m);
   basis_lu_size(m_row_done_, m);
@@ -533,7 +531,6 @@ void BasisLu::factor_begin()
   const bool by_row = !m_br_ready_;
   Index end = 0;
   for (Index k = 0; k < m; ++k) {
-    m_l_of_row_[k] = -1;
     m_ur_len_[k] = 0;
     m_uc_len_[k] = 0;  // U column counts (record_u)
     m_row_done_[k] = 0;
@@ -1459,7 +1456,6 @@ bool BasisLu::refactor_gathered()
   m_l_idx_.clear();
   m_l_val_.clear();
   m_l_prow_.clear();
-  basis_lu_assign(m_l_of_row_, m, Index {-1});
   basis_lu_assign(m_ur_len_, m, Index {0});
   basis_lu_assign(m_uc_len_, m, Index {0});  // U column counts (record_u)
   m_ur_end_ = 0;
@@ -1482,31 +1478,44 @@ void BasisLu::finish_factor()
     const Index prev = m_order_[m_np_ - 1];
     const Index l_end = m_l_idx_.size();
     if (l_end > m_l_start_.back()) {
-      m_l_of_row_[prev] = m_l_prow_.push_back(prev);
+      m_l_prow_.push_back(prev);
       m_l_start_.push_back(l_end);
     }
   }
-  // U rows: no slack yet (a row that grows moves to the end); U by
-  // column, from the rows (the column counts were kept by record_u)
-  basis_lu_size(m_uc_start_, m);
-  basis_lu_size(m_uc_cap_, m);
-  // the columns laid out in pivot order, the order of the dense sweeps
-  // (last to first): their reads of U stream through memory instead of
-  // jumping by slot
+  // The factors of the solves live in pivot order: every index of L, U
+  // and the update file is the position of its pivot, so the sweeps walk
+  // the work vector, the pivots and the factor entries in memory order,
+  // and the pivots a sparse solve still has to visit are a bit set.
+  basis_lu_size(m_spos_, m);
+  basis_lu_size(m_lcol_, m);
+  basis_lu_size(m_lrow_, m);
+  basis_lu_ensure(m_ucol_, m, 1.0);
+  m_ucol_.resize(m);
+  basis_lu_ensure(m_urow_, m, 1.0);
+  m_urow_.resize(m);
   Index p = 0;
+  Index work_u_cols = 0;
+  Index work_u_rows = 0;
   for (Index k = 0; k < m; ++k) {
-    m_ur_cap_[k] = m_ur_len_[k];
-  }
-  for (Index q = 0; q < m_order_.size(); ++q) {
-    const Index r = m_order_[q];
-    if (r < 0) {
-      continue;
-    }
-    const Index k = m_pcol_[r];
-    m_uc_start_[k] = p;
-    m_uc_cap_[k] = m_uc_len_[k];
-    p += m_uc_len_[k];
-    m_uc_len_[k] = 0;
+    const Index r = m_order_[k];
+    const Index s = m_pcol_[r];
+    const double d = m_diag_[r];
+    const Index clen = m_uc_len_[s];
+    const Index rlen = m_ur_len_[r];
+    m_spos_[s] = k;
+    m_ucol_[k] = {.diag = d, .start = p, .len = 0, .cap = clen, .slot = s};
+    m_urow_[k] = {
+        .diag = d,
+        .start = m_ur_start_[r],
+        .len = rlen,
+        .cap = rlen,
+        .slot = s,
+    };
+    m_lcol_[k] = {.start = 0, .len = 0, .row = r};
+    m_lrow_[k] = {.start = 0, .len = 0, .row = r};
+    p += clen;
+    work_u_cols += clen > 0 ? 1 : 0;
+    work_u_rows += rlen > 0 ? 1 : 0;
   }
   const Index unnz = p;
   // twice the room: Forrest–Tomlin appends new columns / row entries
@@ -1515,82 +1524,60 @@ void BasisLu::finish_factor()
   basis_lu_ensure(m_ur_idx_, m_ur_end_ + unnz + m, m_opts_.storage_headroom);
   basis_lu_ensure(m_ur_val_, m_ur_end_ + unnz + m, m_opts_.storage_headroom);
   m_uc_end_ = unnz;
+  // U by column from its rows, and the slots of the rows as positions
   double umax = 0.0;
-  for (Index i = 0; i < m; ++i) {
-    const Index b = m_ur_start_[i];
-    for (Index t = 0; t < m_ur_len_[i]; ++t) {
-      const Index s = m_ur_idx_[b + t];
-      const Index at = m_uc_start_[s] + m_uc_len_[s]++;
-      const double u = m_ur_val_[b + t];
-      m_uc_idx_[at] = i;
+  for (Index k = 0; k < m; ++k) {
+    const Index b = m_urow_[k].start;
+    const Index e = b + m_urow_[k].len;
+    for (Index q = b; q < e; ++q) {
+      const Index c = m_spos_[m_ur_idx_[q]];
+      m_ur_idx_[q] = c;
+      UNode& col = m_ucol_[c];
+      const Index at = col.start + col.len++;
+      const double u = m_ur_val_[q];
+      m_uc_idx_[at] = k;
       m_uc_val_[at] = u;
       umax = std::max(umax, std::abs(u));
     }
   }
-  // L by row: the pivot rows each row's multipliers feed (btran); the
-  // counts at each row's own index, their running ends, then each row
-  // filled from its end in decreasing L order (same order as before,
-  // and each start lands in place)
+  // L by column (as recorded) and by row
   const Index nl = m_l_prow_.size();
-  basis_lu_assign(m_lr_start_, m + 1, Index {0});
   const Index lnnz = m_l_idx_.size();
   for (Index q = 0; q < lnnz; ++q) {
-    ++m_lr_start_[m_l_idx_[q]];
+    const Index k = m_pos_[m_l_idx_[q]];
+    m_l_idx_[q] = k;
+    ++m_lrow_[k].len;
   }
+  Index work_l_rows = 0;
   {
-    Index end = 0;
-    for (Index i = 0; i < m; ++i) {
-      end += m_lr_start_[i];
-      m_lr_start_[i] = end;
+    Index b = 0;
+    for (LNode& e : m_lrow_) {
+      e.start = b;
+      b += e.len;
+      work_l_rows += e.len > 0 ? 1 : 0;
+      e.len = 0;
     }
-    m_lr_start_[m] = lnnz;
   }
   basis_lu_ensure(m_lr_idx_, lnnz, m_opts_.storage_headroom);
   basis_lu_ensure(m_lr_val_, lnnz, m_opts_.storage_headroom);
-  for (Index k = nl - 1; k >= 0; --k) {
-    const Index r = m_l_prow_[k];
-    for (Index q = m_l_start_[k + 1] - 1; q >= m_l_start_[k]; --q) {
-      const Index at = --m_lr_start_[m_l_idx_[q]];
-      m_lr_idx_[at] = r;
+  m_l_first_ = nl > 0 ? m_pos_[m_l_prow_[0]] : 0;
+  m_l_last_ = nl > 0 ? m_pos_[m_l_prow_[nl - 1]] + 1 : 0;
+  for (Index l = 0; l < nl; ++l) {
+    const Index k = m_pos_[m_l_prow_[l]];
+    const Index b = m_l_start_[l];
+    const Index e = m_l_start_[l + 1];
+    m_lcol_[k].start = b;
+    m_lcol_[k].len = e - b;
+    for (Index q = b; q < e; ++q) {
+      LNode& row = m_lrow_[m_l_idx_[q]];
+      const Index at = row.start + row.len++;
+      m_lr_idx_[at] = k;
       m_lr_val_[at] = m_l_val_[q];
     }
   }
-  // the pivots with work for the dense sweeps
-  m_ucd_.clear();
-  basis_lu_assign(m_ucd_of_slot_, m, Index {-1});
-  m_ur_list_.clear();
-  m_lr_list_.clear();
-  for (Index q = 0; q < m_order_.size(); ++q) {
-    const Index r = m_order_[q];
-    if (r < 0) {
-      continue;
-    }
-    const Index s = m_pcol_[r];
-    if (m_uc_len_[s] > 0) {
-      m_ucd_of_slot_[s] = static_cast<Index>(m_ucd_.size());
-      m_ucd_.push_back({
-          .row = r,
-          .slot = s,
-          .start = m_uc_start_[s],
-          .len = m_uc_len_[s],
-          .diag = m_diag_[r],
-      });
-    }
-    if (m_ur_len_[r] > 0) {
-      m_ur_list_.push_back(q);
-    }
-    if (m_lr_start_[r + 1] > m_lr_start_[r]) {
-      m_lr_list_.push_back(r);
-    }
-  }
-  m_ur_list_dirty_ = false;
-  m_ur_list_.reserve(m);  // rebuilt inside a solve (build_ur_list)
-  // the updates append one entry each: room for them, kept over factors
-  m_ucd_.reserve(m_ucd_.size()
-                 + static_cast<std::size_t>(std::min(m_opts_.update_limit, m)));
-  m_stats_.work_u_cols = static_cast<Index>(m_ucd_.size());
-  m_stats_.work_u_rows = m_ur_list_.size();
-  m_stats_.work_l_rows = m_lr_list_.size();
+  m_stats_.work_u_cols = work_u_cols;
+  m_stats_.work_u_rows = work_u_rows;
+  m_stats_.work_l_rows = work_l_rows;
   // update file empty; its room follows the longest file so far
   {
     const double h = m_opts_.storage_headroom;
@@ -1604,14 +1591,10 @@ void BasisLu::finish_factor()
     basis_lu_room(m_l_start_, m_l_start_.size(), h);
     basis_lu_room(m_l_prow_, m_l_prow_.size(), h);
   }
-  // the eta-column marks are set only at entries of the eta file
-  if (m_eta_col_.size() == m) {
-    for (const Index i : m_eta_idx_) {
-      m_eta_col_[i] = 0;
-    }
-  } else {
-    basis_lu_assign(m_eta_col_, m, std::uint8_t {0});
-  }
+  std::ranges::fill(m_eta_bits0_, std::uint64_t {0});
+  std::ranges::fill(m_eta_bits1_, std::uint64_t {0});
+  std::ranges::fill(m_moved_bits0_, std::uint64_t {0});
+  std::ranges::fill(m_moved_bits1_, std::uint64_t {0});
   m_eta_start_.clear();
   m_eta_start_.push_back(0);
   m_eta_pivot_.clear();
@@ -1641,28 +1624,9 @@ void BasisLu::finish_factor()
   m_stats_.growth = m_b_max_ > 0.0 ? std::max(umax, dmax) / m_b_max_ : -1.0;
   m_drop_ = m_opts_.drop_in_solves ? m_opts_.drop_tolerance : 0.0;
   m_cancel_ = cancel_tolerance(m_opts_);
-  // solve workspaces
-  if (m_work_.size != m) {
-    m_work_.resize(m);
-  } else {
-    m_work_.clear();
-  }
-  if (m_spike_.size != m) {
-    m_spike_.resize(m);
-  }
-  // stamps run on over factors (next_stamp clears at wrap-around)
-  if (m_visit_.size() != m) {
-    basis_lu_assign(m_visit_, m, std::uint32_t {0});
-    m_stamp_ = 0;
-  }
-  basis_lu_ensure(m_stack_, m, m_opts_.storage_headroom);
-  basis_lu_ensure(m_stack_pos_, m, m_opts_.storage_headroom);
-  basis_lu_ensure(m_topo_, m, m_opts_.storage_headroom);
-  basis_lu_ensure(m_heap_, m, m_opts_.storage_headroom);
-  // the update's row workspace: every entry it writes it zeroes again
-  if (m_wk_.size() != m) {
-    basis_lu_assign(m_wk_, m, 0.0);
-  }
+  // solve workspaces: every position the updates may append (more are
+  // made room for by the update itself); all zero between the calls
+  size_positions(m + std::min(m_opts_.update_limit, m) + 1);
   m_factored_ = true;
 }
 
@@ -1689,24 +1653,22 @@ std::size_t BasisLu::memory_bytes() const noexcept
   add(m_diag_);
   add(m_order_);
   add(m_pos_);
+  add(m_spos_);
+  add(m_ucol_);
+  add(m_urow_);
+  add(m_lcol_);
+  add(m_lrow_);
   add(m_l_start_);
   add(m_l_idx_);
   add(m_l_prow_);
   add(m_l_val_);
-  add(m_l_of_row_);
-  add(m_lr_start_);
   add(m_lr_idx_);
   add(m_lr_val_);
-  add(m_uc_start_);
   add(m_uc_len_);
-  add(m_uc_cap_);
   add(m_uc_idx_);
   add(m_uc_val_);
-  add(m_ucd_);
-  add(m_ucd_of_slot_);
   add(m_ur_start_);
   add(m_ur_len_);
-  add(m_ur_cap_);
   add(m_ur_idx_);
   add(m_ur_val_);
   add(m_eta_start_);
@@ -1749,12 +1711,15 @@ std::size_t BasisLu::memory_bytes() const noexcept
   add(m_seq_row_);
   add(m_seq_slot_);
   add(m_visit_);
-  add(m_stack_);
-  add(m_stack_pos_);
-  add(m_topo_);
   add(m_heap_);
-  add(m_work_.index);
-  add(m_work_.array);
+  add(m_x_);
+  add(m_bits0_);
+  add(m_bits1_);
+  add(m_eta_bits0_);
+  add(m_eta_bits1_);
+  add(m_moved_bits0_);
+  add(m_moved_bits1_);
+  add(m_moved_to_);
   add(m_spike_.index);
   add(m_spike_.array);
   return b;

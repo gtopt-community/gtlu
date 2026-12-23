@@ -87,15 +87,16 @@ row-wise: a dot product in FTRAN, a scatter in BTRAN.  L is held by
 columns (FTRAN) and by rows (BTRAN), so every triangular stage runs in
 the orientation that touches only the nonzeros it needs.
 
-Each stage chooses between a Gilbert–Peierls depth-first reach and a
-dense sweep, by the input density and a running prediction of the
-output density (Hall and McKinnon 2005).  The reach stops once its work
-passes `hyper_budget` times the length of the stage's dense sweep (0.5
-by default; 1 and 2 gave 6 and 18 % more on the 99k-row path).  The
-dense sweeps skip the trivial pivots: they go over work lists of the
-pivots that have a U column, a U row or an L row, and finish the rest
-from the index list in one pass.  The visit marks are stamps, so no
-stage clears them.
+The factors and the work vector are indexed by pivot position, so every
+stage walks memory in one direction.  A stage is either a dense sweep or
+hypersparse: the pivots still to visit are kept as a set of bits by
+position (with a second level, one bit per word), taken in order; the
+columns or rows applied queue the positions they write.  There is no
+symbolic search beforehand, and a value that cancels stops there.  The
+choice follows the input density and a running prediction of the output
+density (Hall and McKinnon 2005); a hypersparse stage goes on as a dense
+sweep after `hyper_budget` times m pivots.  Both do the same operations
+in the same order, so the results have the same bits.
 
 Values at `drop_tolerance` are dropped inside the stages
 (`drop_in_solves`), not only at the end.  Without that, entries that
