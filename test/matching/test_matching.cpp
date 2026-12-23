@@ -19,6 +19,7 @@
 
 #include "patterns.hpp"
 
+#ifndef GTLU_NO_ALLOCATION_COUNT  // see CMakeLists.txt
 namespace
 {
 std::size_t g_allocations = 0;
@@ -40,6 +41,7 @@ void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 namespace
 {
@@ -543,6 +545,7 @@ void hopeless_regions()
   }
 }
 
+#ifndef GTLU_NO_ALLOCATION_COUNT
 template<class I>
 void no_allocation()
 {
@@ -563,6 +566,7 @@ void no_allocation()
   CHECK(rank_b.cardinality == structural_rank(b.view()).cardinality);
   ws.reserve(-1, -1, -1);
 }
+#endif
 
 void run(const char* name, void (*body32)(), void (*body64)())
 {
@@ -592,7 +596,9 @@ int main()
   RUN(random_small);
   RUN(random_medium);
   RUN(hopeless_regions);
+#ifndef GTLU_NO_ALLOCATION_COUNT
   RUN(no_allocation);
+#endif
   std::printf("%zu cases, %zu checks, %zu failures\n", g_cases, g_checks,
               g_failures);
   return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -185,26 +185,37 @@ if(GTLU_BUILD_TESTS)
     "GTLU_VERSION=\"${PROJECT_VERSION}\"" "DOCTEST_COUNTER=__COUNTER__"
     "$<$<BOOL:${GTLU_EIGEN}>:GTLU_HAS_EIGEN=1>")
   add_test(NAME gtlu_tests COMMAND gtlu_tests)
-  # the band engines allocate nothing after the first factor: its own
-  # executable, it replaces the global operator new
-  add_executable(gtlu_band_alloc_test test/band_alloc/test_band_alloc.cpp)
-  target_link_libraries(gtlu_band_alloc_test PRIVATE gtopt-lu::gtlu)
-  target_compile_options(gtlu_band_alloc_test PRIVATE ${GTLU_WARNING_FLAGS}
-    # malloc-backed operator new / free-backed delete: GCC flags the pair
-    # once the allocator calls are inlined (a false positive here)
-    "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
-  add_test(NAME gtlu_band_alloc_test COMMAND gtlu_band_alloc_test)
-  # a failed allocation, then the same call again: its own executable, it
-  # replaces the global operator new
-  add_executable(gtlu_alloc_failure_test test/alloc/test_alloc_failure.cpp)
-  target_link_libraries(gtlu_alloc_failure_test PRIVATE gtopt-lu::gtlu)
-  target_compile_options(gtlu_alloc_failure_test PRIVATE ${GTLU_WARNING_FLAGS}
-    "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
-  add_test(NAME gtlu_alloc_failure_test COMMAND gtlu_alloc_failure_test)
+  # clang's thread and memory sanitizer runtimes define the global operator
+  # new themselves: a test that replaces it does not link there.  The flag
+  # comes from GTLU_SANITIZER or from a parent project.
+  get_directory_property(_gtlu_dir_options COMPILE_OPTIONS)
+  set(GTLU_TEST_REPLACES_NEW ON)
+  if("${CMAKE_CXX_FLAGS};${_gtlu_dir_options}" MATCHES "-fsanitize=[a-z,]*(thread|memory)")
+    set(GTLU_TEST_REPLACES_NEW OFF)
+  endif()
+
+  if(GTLU_TEST_REPLACES_NEW)
+    # the band engines allocate nothing after the first factor: its own
+    # executable, it replaces the global operator new
+    add_executable(gtlu_band_alloc_test test/band_alloc/test_band_alloc.cpp)
+    target_link_libraries(gtlu_band_alloc_test PRIVATE gtopt-lu::gtlu)
+    target_compile_options(gtlu_band_alloc_test PRIVATE ${GTLU_WARNING_FLAGS}
+      # malloc-backed operator new / free-backed delete: GCC flags the pair
+      # once the allocator calls are inlined (a false positive here)
+      "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
+    add_test(NAME gtlu_band_alloc_test COMMAND gtlu_band_alloc_test)
+    # a failed allocation, then the same call again: its own executable, it
+    # replaces the global operator new
+    add_executable(gtlu_alloc_failure_test test/alloc/test_alloc_failure.cpp)
+    target_link_libraries(gtlu_alloc_failure_test PRIVATE gtopt-lu::gtlu)
+    target_compile_options(gtlu_alloc_failure_test PRIVATE ${GTLU_WARNING_FLAGS}
+      "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
+    add_test(NAME gtlu_alloc_failure_test COMMAND gtlu_alloc_failure_test)
+  endif()
   # its own executable: it replaces the global operator new to count
   # allocations (multi-RHS / low-rank steady state must allocate nothing).
   # Not with a sanitizer, whose runtime defines operator new itself.
-  if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
+  if(NOT "${CMAKE_CXX_FLAGS};${_gtlu_dir_options}" MATCHES "-fsanitize=")
     add_executable(gtlu_alloc_tests test/alloc/test_multi_rhs_alloc.cpp)
     target_link_libraries(gtlu_alloc_tests PRIVATE gtopt-lu::gtlu)
     target_compile_options(gtlu_alloc_tests PRIVATE ${GTLU_WARNING_FLAGS})
@@ -236,6 +247,9 @@ if(GTLU_BUILD_TESTS)
   foreach(name IN ITEMS gtlu_matching_test gtlu_matching_eager_test)
     target_compile_options(${name} PRIVATE ${GTLU_WARNING_FLAGS}
       "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
+    if(NOT GTLU_TEST_REPLACES_NEW)
+      target_compile_definitions(${name} PRIVATE GTLU_NO_ALLOCATION_COUNT)
+    endif()
     add_test(NAME ${name} COMMAND ${name})
   endforeach()
 
