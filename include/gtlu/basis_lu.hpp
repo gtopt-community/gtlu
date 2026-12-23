@@ -68,7 +68,10 @@
  * after it `ftran`, `btran` and `update` allocate nothing and `factor` /
  * `refactor` of a basis of similar size allocate nothing either (a
  * storage array grows only when a factor needs more room than any
- * before).  One `BasisLu` belongs to one thread at a time.
+ * before).  One `BasisLu` belongs to one thread at a time.  When an
+ * allocation fails, `std::bad_alloc` leaves the call; a `factor`,
+ * `refactor` or `update` that ends so drops the factors and the
+ * workspaces (`factored()` false), and a later `factor` starts afresh.
  */
 
 #pragma once
@@ -103,7 +106,8 @@ struct SparseVec
   SparseVec() = default;
   explicit SparseVec(Index n) { resize(n); }
 
-  /// Sizes the vector (all zero).  Allocates when n grows.
+  /// Sizes the vector (all zero).  Allocates when n grows; if that
+  /// fails, the vector is left with size 0.
   void resize(Index n);
   /// Zeroes the listed entries (all of them when the list is unknown or
   /// longer than size / 4).  No allocation.
@@ -519,6 +523,10 @@ private:
   void record_l(Index row, double l);
   void record_u(Index slot, double u);
   void finish_factor();
+  /// Back to the state of a new object (options and statistics stay):
+  /// after an exception, some workspaces are of the old size and some of
+  /// the new one.
+  void drop_factor() noexcept;
 
   // ---- solves ----
   [[nodiscard]] bool use_hyper(Index in_count, double& avg) const noexcept;

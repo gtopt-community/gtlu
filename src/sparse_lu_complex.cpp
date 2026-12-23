@@ -336,10 +336,10 @@ Expected<> ComplexNumeric::refined_solve(SolveOp op,
   }
   auto& w = *m_impl_;
   if (w.ref_b.size() != n) {
-    w.ref_b.assign(n, Complex {});
     w.ref_r.assign(n, Complex {});
     w.ref_x.assign(n, Complex {});
     w.ref_den.assign(n, 0.0);
+    w.ref_b.assign(n, Complex {});  // last: its size stands for the four
   }
   std::ranges::copy(rhs, w.ref_b.begin());
   if (auto r = solve(op, rhs); !r) {

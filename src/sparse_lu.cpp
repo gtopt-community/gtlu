@@ -1059,9 +1059,6 @@ Status run_scalar(const detail::BuiltinRows& rows,
 }
 
 /// The threshold factor (Pivoting::threshold, or the fallback of the
-void build_transposed_factors(const detail::BuiltinRows& rows,
-                              BuiltinNumeric& f) noexcept;
-
 /// static order): `f.threshold` is set, `tf_valid` on success.
 Status threshold_factor_of(const BuiltinSymbolic& s,
                            BuiltinNumeric& f,
@@ -1140,22 +1137,24 @@ Status threshold_factor_of(const BuiltinSymbolic& s,
 /// `solve_sparse` FTRAN: a nonzero w_j in L w = y can only feed rows
 /// i > j with L(i, j) != 0 (column j of L), and a nonzero z_j in
 /// (D + U) z = w can only feed rows i < j with U(i, j) != 0 (column j
-/// of U).  Uses `f.hs_iter` as the column cursors.
-void build_transposed_factors(const detail::BuiltinRows& rows,
-                              BuiltinNumeric& f) noexcept
+/// of U).  Uses `f.hs_iter` as the column cursors.  False when there is
+/// no memory for them (the dense sweeps need none).
+[[nodiscard]] bool build_transposed_factors(const detail::BuiltinRows& rows,
+                                            BuiltinNumeric& f) noexcept
 {
-  if (f.hs_x.empty()) {
-    return;
-  }
   const Index n = rows.l_ptr.size() - 1;
   const Index* lp = rows.l_ptr.data();
   const Index* lc = rows.l_col.data();
   const Index* up = rows.u_ptr.data();
   const Index* uc = rows.u_col.data();
-  f.lt_ptr.assign(n + 1, 0);
-  f.ut_ptr.assign(n + 1, 0);
-  f.lt_col.resize(lp[n]);
-  f.ut_col.resize(up[n]);
+  try {
+    f.lt_ptr.assign(n + 1, 0);
+    f.ut_ptr.assign(n + 1, 0);
+    f.lt_col.resize(lp[n]);
+    f.ut_col.resize(up[n]);
+  } catch (...) {
+    return false;
+  }
   for (Index i = 0; i < n; ++i) {
     for (Index p = lp[i]; p < lp[i + 1]; ++p) {
       ++f.lt_ptr[lc[p] + 1];
@@ -1182,6 +1181,8 @@ void build_transposed_factors(const detail::BuiltinRows& rows,
       f.ut_col[f.hs_iter[uc[q]]++] = i;
     }
   }
+  f.lt_valid = true;
+  return true;
 }
 
 /// A static-order failure that the threshold fallback may repair: a
@@ -1528,12 +1529,17 @@ Status builtin_solve_sparse(const BuiltinSymbolic& s,
   out_count = 0;
   used_hyper = false;
   reach_nodes = 0;
+  const auto& rows =
+      f.threshold ? f.rows : static_cast<const detail::BuiltinRows&>(s);
+  // the last test builds the factors' transposed graphs, once per factor
+  // (not per factor of callers that only solve dense right-hand sides)
   if (f.nblocks > 0 || (s.block && !f.threshold) || f.hs_x.empty()
-      || static_cast<Index>(nz.size()) > n / 8)
+      || static_cast<Index>(nz.size()) > n / 8
+      || (!f.lt_valid && !build_transposed_factors(rows, f)))
   {
-    // block factors (2x2 pairs, or the block path), a small matrix or a
-    // dense right-hand side: the solve of the factors held, whatever
-    // their kind
+    // block factors (2x2 pairs, or the block path), a small matrix, a
+    // dense right-hand side or no memory for the graphs: the solve of
+    // the factors held, whatever their kind
     if (transpose) {
       builtin_solve_transpose(&s, &f, b);
     } else {
@@ -1541,8 +1547,6 @@ Status builtin_solve_sparse(const BuiltinSymbolic& s,
     }
   } else {
     used_hyper = true;
-    const auto& rows =
-        f.threshold ? f.rows : static_cast<const detail::BuiltinRows&>(s);
     const Index* prow = f.threshold ? f.tf.prow.data() : nullptr;
     const Index* q = f.threshold ? s.order.q.data() : nullptr;
     const Index* in_inv = f.threshold
@@ -1561,13 +1565,6 @@ Status builtin_solve_sparse(const BuiltinSymbolic& s,
     const double* u = f.u.data();
     const double* d = f.d.data();
     double* x = f.hs_x.data();
-    if (!f.lt_valid) {
-      // the factors' transposed graphs, once per factor (not per factor
-      // of callers that only solve dense right-hand sides)
-      build_transposed_factors(rows, f);
-      f.lt_valid = true;
-    }
-
     Index n_seeds = 0;
     for (const Index r : nz) {
       const Index k = in_inv != nullptr ? in_inv[r] : r;
@@ -3608,10 +3605,10 @@ Expected<Index> Numeric::refined_sparse_solve(std::span<const double> values,
   }
   const auto n = static_cast<std::size_t>(sym.pattern().n);
   if (m_ref_b_.size() != n) {
-    m_ref_b_.assign(n, 0.0);
     m_ref_r_.assign(n, 0.0);
     m_ref_den_.assign(n, 0.0);
     m_ref_x_.assign(n, 0.0);
+    m_ref_b_.assign(n, 0.0);  // last: its size stands for the four
   }
   auto* bn = builtin_numeric(sym, m_handle_.get());
   if (n < 64 || bn == nullptr || bn->hs_seeds.size() < sym.pattern().n) {
@@ -3796,10 +3793,10 @@ Expected<> Numeric::refined_solve(std::span<const double> values,
     return transpose ? solve_transpose(rhs) : solve(rhs);  // their error
   }
   if (m_ref_b_.size() != n) {
-    m_ref_b_.assign(n, 0.0);
     m_ref_r_.assign(n, 0.0);
     m_ref_den_.assign(n, 0.0);
     m_ref_x_.assign(n, 0.0);
+    m_ref_b_.assign(n, 0.0);  // last: its size stands for the four
   }
   std::ranges::copy(rhs, m_ref_b_.begin());
   if (auto r = transpose ? solve_transpose(rhs) : solve(rhs); !r) {

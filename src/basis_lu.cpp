@@ -108,10 +108,12 @@ void basis_lu_assign(IndexVector<T>& v, Index n, const T& x)
 
 void SparseVec::resize(Index n)
 {
-  size = n;
+  // `size` last: it says that both arrays are there
+  size = 0;
   count = 0;
   index.assign(n, 0);
   array.assign(n, 0.0);
+  size = n;
 }
 
 void SparseVec::clear() noexcept
@@ -331,7 +333,7 @@ Expected<> BasisLu::gather(const CscView& a,
 // ------------------------------------------------------------------ factor
 
 Expected<> BasisLu::factor(const CscView& b)
-{
+try {
   if (b.n_rows != b.n_cols || b.n_rows < 0
       || b.col_ptr.size() != static_cast<std::size_t>(b.n_cols) + 1)
   {
@@ -344,10 +346,13 @@ Expected<> BasisLu::factor(const CscView& b)
     return ok;
   }
   return factor_gathered();
+} catch (...) {
+  drop_factor();
+  throw;
 }
 
 Expected<> BasisLu::factor(const CscView& a, std::span<const Index> basic)
-{
+try {
   if (std::cmp_not_equal(basic.size(), a.n_rows)
       || a.col_ptr.size() != static_cast<std::size_t>(a.n_cols) + 1)
   {
@@ -371,10 +376,13 @@ Expected<> BasisLu::factor(const CscView& a, std::span<const Index> basic)
     return ok;
   }
   return factor_gathered();
+} catch (...) {
+  drop_factor();
+  throw;
 }
 
 Expected<> BasisLu::refactor(const CscView& b)
-{
+try {
   if (!m_factored_ || b.n_cols != m_m_ || b.n_rows != m_m_
       || b.col_ptr.size() != static_cast<std::size_t>(b.n_cols) + 1)
   {
@@ -388,10 +396,13 @@ Expected<> BasisLu::refactor(const CscView& b)
   }
   ++m_stats_.refactor_fallbacks;
   return factor_gathered();
+} catch (...) {
+  drop_factor();
+  throw;
 }
 
 Expected<> BasisLu::refactor(const CscView& a, std::span<const Index> basic)
-{
+try {
   if (!m_factored_ || std::cmp_not_equal(basic.size(), m_m_) || a.n_rows != m_m_
       || a.col_ptr.size() != static_cast<std::size_t>(a.n_cols) + 1)
   {
@@ -410,6 +421,16 @@ Expected<> BasisLu::refactor(const CscView& a, std::span<const Index> basic)
   }
   ++m_stats_.refactor_fallbacks;
   return factor_gathered();
+} catch (...) {
+  drop_factor();
+  throw;
+}
+
+void BasisLu::drop_factor() noexcept
+{
+  const BasisLuStats stats = m_stats_;
+  *this = BasisLu(m_opts_);
+  m_stats_ = stats;
 }
 
 /// Resets the recorded factor and sizes the per-row arrays.
@@ -1563,6 +1584,7 @@ void BasisLu::finish_factor()
     }
   }
   m_ur_list_dirty_ = false;
+  m_ur_list_.reserve(m);  // rebuilt inside a solve (build_ur_list)
   // the updates append one entry each: room for them, kept over factors
   m_ucd_.reserve(m_ucd_.size()
                  + static_cast<std::size_t>(std::min(m_opts_.update_limit, m)));

@@ -42,6 +42,12 @@ follows [Semantic Versioning](https://semver.org/).
 - `BasisLu::set_options` with another `update` method while updates are
   live read past the end of the update file.  The method now changes at
   the next factor (at once when no update is live).
+- A failed allocation no longer leaves an object that the next call
+  corrupts.  `BasisLu` drops its factors and workspaces when `factor`,
+  `refactor` or `update` throws; the threshold factor (real and complex),
+  the refined solves, `ScaledNumeric` and the parallel kernel mark a workspace as ready only
+  once all of it is there; `solve_sparse` runs the dense sweep when the
+  graphs of its searches cannot be allocated, instead of terminating.
 - `BasisLu::ftran` / `btran` (SparseVec and dense overloads) returned
   without solving, and without any sign, when the vector's size was not
   m: the caller got its right-hand side back as the "solution".  A

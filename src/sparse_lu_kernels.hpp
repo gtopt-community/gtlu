@@ -710,8 +710,9 @@ void kernel_reserve_more(IndexVector<Index>& idx,
   if (cap - used < need) {
     throw std::bad_alloc();
   }
-  idx.resize(cap);
+  // idx last: its size is the room both have
   val.resize(cap);
+  idx.resize(cap);
 }
 
 /// `detail::threshold_factor` (Gilbert–Peierls threshold partial
@@ -736,7 +737,6 @@ Status threshold_factor_t(const Pattern& p,
     const Index nnz = p.nnz();
     if (w.pinv.size() != n) {
       w.prow.assign(n, -1);
-      w.pinv.assign(n, -1);
       w.mark.assign(n, -1);
       w.stack.assign(n, 0);
       w.pstack.assign(n, 0);
@@ -749,6 +749,8 @@ Status threshold_factor_t(const Pattern& p,
       w.lx.resize(std::max<Index>(nnz, 1));
       w.ui.resize(std::max<Index>(nnz, 1));
       w.ux.resize(std::max<Index>(nnz, 1));
+      // last: its size says that the workspace is complete
+      w.pinv.assign(n, -1);
     }
     std::ranges::fill(w.pinv, -1);
     std::ranges::fill(w.mark, -1);
@@ -1006,8 +1008,10 @@ Status threshold_factor_t(const Pattern& p,
     w.growth_row = u_arg;
     return Status::ok;
   } catch (const std::bad_alloc&) {
+    w.pinv.clear();  // x holds a partial column: a new workspace next time
     return Status::out_of_memory;
   } catch (...) {
+    w.pinv.clear();
     return Status::failed;
   }
 }

@@ -1405,7 +1405,7 @@ void BasisLu::btran(std::span<double> v)
 // ------------------------------------------------------------------ update
 
 UpdateStatus BasisLu::update(const SparseVec& x, Index slot)
-{
+try {
   if (m_factored_ && x.size != m_m_) {
     refuse_size();  // not applied: the caller refactors
     return UpdateStatus::invalid;
@@ -1423,6 +1423,9 @@ UpdateStatus BasisLu::update(const SparseVec& x, Index slot)
       (x.count < 0 ? m_m_ : x.count) + (m_eta_idx_.size() - e0) + 1 + m_uwork_;
   m_stats_.solve_work_since_factor += w;
   return st;
+} catch (...) {
+  drop_factor();
+  throw;
 }
 
 UpdateStatus BasisLu::update_done()
@@ -1583,7 +1586,7 @@ void BasisLu::u_col_room(Index s, Index extra)
 }
 
 UpdateStatus BasisLu::update(Index slot, double alpha, double scale)
-{
+try {
   if (!m_factored_ || slot < 0 || slot >= m_m_
       || m_update_ != UpdateMethod::forrest_tomlin || !std::isfinite(scale)
       || scale == 0.0)
@@ -1598,6 +1601,9 @@ UpdateStatus BasisLu::update(Index slot, double alpha, double scale)
   const std::int64_t w = spike + (m_eta_idx_.size() - e0) + 1 + m_uwork_;
   m_stats_.solve_work_since_factor += w;
   return st;
+} catch (...) {
+  drop_factor();
+  throw;
 }
 
 UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)

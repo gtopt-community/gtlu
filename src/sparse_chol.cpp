@@ -1092,10 +1092,10 @@ Expected<> Numeric::solve(std::span<const double> values, std::span<double> rhs)
   }
   const auto n = uz(sym.n());
   if (m_ref_b_.size() != n) {
-    m_ref_b_.assign(n, 0.0);
     m_ref_r_.assign(n, 0.0);
     m_ref_den_.assign(n, 0.0);
     m_ref_x_.assign(n, 0.0);
+    m_ref_b_.assign(n, 0.0);  // last: its size stands for the four
   }
   std::ranges::copy(rhs, m_ref_b_.begin());
   if (auto r = solve(rhs); !r) {

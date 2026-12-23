@@ -668,8 +668,8 @@ int parallel_rows_factor(ParallelRows& p,
       p.ws_n = n;
     }
     if (args.perturb && p.pert.size() != n) {
-      p.pert.assign(n, 0);
       p.d_orig.assign(n, 0.0);
+      p.pert.assign(n, 0);  // last: its size stands for both
     }
   } catch (const std::bad_alloc&) {
     return -1;  // no workspace: the serial kernel needs none

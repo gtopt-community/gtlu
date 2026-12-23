@@ -190,6 +190,13 @@ if(GTLU_BUILD_TESTS)
     # once the allocator calls are inlined (a false positive here)
     "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
   add_test(NAME gtlu_band_alloc_test COMMAND gtlu_band_alloc_test)
+  # a failed allocation, then the same call again: its own executable, it
+  # replaces the global operator new
+  add_executable(gtlu_alloc_failure_test test/alloc/test_alloc_failure.cpp)
+  target_link_libraries(gtlu_alloc_failure_test PRIVATE gtopt-lu::gtlu)
+  target_compile_options(gtlu_alloc_failure_test PRIVATE ${GTLU_WARNING_FLAGS}
+    "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
+  add_test(NAME gtlu_alloc_failure_test COMMAND gtlu_alloc_failure_test)
   # its own executable: it replaces the global operator new to count
   # allocations (multi-RHS / low-rank steady state must allocate nothing).
   # Not with a sanitizer, whose runtime defines operator new itself.

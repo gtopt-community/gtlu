@@ -87,9 +87,9 @@ Expected<> ScaledNumeric::scale(std::span<const double> values,
   const auto& p = sym->pattern();
   const auto n = static_cast<std::size_t>(p.n);
   if (recompute_rows) {
-    m_r_.resize(n);
     m_c_.resize(n);
     m_tmp_.resize(n);
+    m_r_.resize(n);  // last: its size stands for the three
     if (m_weighted_) {
       std::ranges::copy(m_w_c_, m_c_.begin());
     } else {
