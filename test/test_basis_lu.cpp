@@ -20,6 +20,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include <doctest/doctest.h>
@@ -1363,13 +1364,20 @@ TEST_CASE("BasisLu: dense U sweep entries through many updates")  // NOLINT
     } else {
       ++applied;
     }
-    if (step % 25 == 24) {
+    // Updates without end lose digits by chance: with none of these
+    // factors, about half the seeds of this path miss the bounds below.
+    // 100 updates (the default limit) keep them on every seed tried.
+    if (step % 100 == 99) {
+      REQUIRE(dense.factor(b.view()).has_value());
+      REQUIRE(hyper.factor(bh.view()).has_value());
+    }
+    if (step % 25 == 23) {
       // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
       std::mt19937 c1(static_cast<std::uint32_t>(step));
       // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
       std::mt19937 c2(static_cast<std::uint32_t>(step));
-      // 400 random updates without a refactor lose some digits; a
-      // stale entry would lose them all
+      // the random updates lose some digits; a stale entry would lose
+      // them all
       CHECK(check_solves(dense, b, 3, c1) <= 1e7 * k_eps);
       CHECK(check_solves(hyper, bh, 3, c2) <= 1e7 * k_eps);
       // and the dense sweep of one factor solves as its hypersparse one
@@ -2286,6 +2294,129 @@ TEST_CASE("BasisLu: a row twice in a column is refused")  // NOLINT
   CHECK(lu.factor(good.view()).has_value());
 }
 
+TEST_CASE("BasisLu: logicals and duplicate rows of [A | I]")  // NOLINT
+{
+  // A (4 x 3): column 0 holds the adjacent rows 1, 2, 3 (each the first
+  // or the last entry of its row), column 1 the rows 0, 1, column 2 rows
+  // 2, 3; the logicals are the columns 3..6
+  const std::vector<Index> ptr {
+      0,
+      3,
+      5,
+      7,
+  };
+  std::vector<Index> idx {
+      1,
+      2,
+      3,
+      0,
+      1,
+      2,
+      3,
+  };
+  const std::vector<double> val {
+      2.0,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      -8.0,
+  };
+  const auto view = [&]
+  {
+    return CscView {
+        .n_rows = 4,
+        .n_cols = 3,
+        .col_ptr = ptr,
+        .row_idx = idx,
+        .values = val,
+    };
+  };
+  for (const bool triangular : {true, false}) {
+    CAPTURE(triangular);
+    BasisLu lu(BasisLuOptions {
+        .refactor_triangular = triangular,
+    });
+    const std::vector<Index> basic {
+        0,
+        5,
+        1,
+        2,
+    };  // logical of row 2
+    REQUIRE(lu.factor(view(), basic).has_value());
+    for (int round = 0; round < 2; ++round) {
+      // B x = B * (1, 2, 3, 4)
+      std::vector<double> v {
+          15.0,
+          20.0,
+          33.0,
+          -28.0,
+      };
+      lu.ftran(v);
+      for (Index s = 0; s < 4; ++s) {
+        CHECK(v[ux(s)] == doctest::Approx(static_cast<double>(s + 1)));
+      }
+      REQUIRE(lu.refactor(view(), basic).has_value());
+    }
+    // the same logical twice is singular: one slot and one row are left
+    const std::vector<Index> same {
+        0,
+        5,
+        5,
+        2,
+    };
+    const auto bad = lu.factor(view(), same);
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error().status == Status::singular);
+    CHECK(lu.deficient_slots().size() == 1);
+    REQUIRE(lu.deficient_rows().size() == 1);
+    CHECK(lu.deficient_rows()[0] == 0);
+    CHECK_FALSE(lu.factored());
+    // a row twice in a column, next to each other or not, whether its
+    // row belongs to a logical or not
+    for (const auto& rows :
+         {
+             std::vector<Index> {
+                 2,
+                 2,
+                 3,
+                 0,
+                 1,
+                 2,
+                 3,
+             },
+             std::vector<Index> {
+                 1,
+                 2,
+                 1,
+                 0,
+                 1,
+                 2,
+                 3,
+             },
+             std::vector<Index> {
+                 1,
+                 3,
+                 3,
+                 0,
+                 1,
+                 2,
+                 3,
+             },
+         })
+    {
+      const auto good = std::exchange(idx, rows);
+      const auto dup = lu.factor(view(), basic);
+      REQUIRE_FALSE(dup.has_value());
+      CHECK(dup.error().status == Status::invalid);
+      CHECK_FALSE(lu.factored());
+      idx = good;
+    }
+    REQUIRE(lu.factor(view(), basic).has_value());
+  }
+}
+
 TEST_CASE("BasisLu: another update method asked for between updates")  // NOLINT
 {
   constexpr auto ft = UpdateMethod::forrest_tomlin;
@@ -2421,6 +2552,79 @@ TEST_CASE("BasisLu: default drops on a basis in small units")  // NOLINT
       CHECK(resid(b, dense_of(v), rhs) <= 1e-12);
     }
     CHECK(check_solves(lu, b, 4, rng) <= 1e-12);
+  }
+}
+
+TEST_CASE("BasisLu: stored zeros and values near the overflow")
+{
+  // column 1 stores a zero in row 0 and in row 2: no entry of the factor
+  const std::vector<Index> ptr {
+      0,
+      2,
+      5,
+      7,
+  };
+  const std::vector<Index> idx {
+      0,
+      1,
+      0,
+      1,
+      2,
+      1,
+      2,
+  };
+  std::vector<double> val {
+      2.0,
+      1.0,
+      0.0,
+      4.0,
+      -0.0,
+      1.0,
+      5.0,
+  };
+  const CscView b {
+      .n_rows = 3,
+      .n_cols = 3,
+      .col_ptr = ptr,
+      .row_idx = idx,
+      .values = val,
+  };
+  BasisLu lu;
+  REQUIRE(lu.factor(b).has_value());
+  CHECK(lu.l_nnz() + lu.u_nnz() == 2);  // beside the diagonal
+  std::vector<double> x {
+      2.0,
+      6.0,
+      5.0,
+  };
+  lu.ftran(std::span<double> {x});
+  CHECK(x[0] == doctest::Approx(1.0));
+  CHECK(x[1] == doctest::Approx(1.0));
+  CHECK(x[2] == doctest::Approx(1.0));
+
+  // finite values whose sum is not: accepted; one Inf or NaN among them:
+  // refused, with its place
+  for (double& v : val) {
+    v *= 3e307;
+  }
+  REQUIRE(lu.factor(b).has_value());
+  for (const double bad :
+       {
+           std::numeric_limits<double>::infinity(),
+           std::numeric_limits<double>::quiet_NaN(),
+       })
+  {
+    std::vector<double> v2 = val;
+    v2[5] = bad;
+    const auto r = lu.factor(CscView {
+        .n_rows = 3,
+        .n_cols = 3,
+        .col_ptr = ptr,
+        .row_idx = idx,
+        .values = v2,
+    });
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().status == Status::invalid_value);
   }
 }
 
