@@ -68,6 +68,7 @@ Status match_columns(const Pattern& p,
   col_row.resize(p.n);
   IndexVector<Index> row_col(p.n);
   matching::Workspace<Index> workspace;
+  ++matching_count();
   const auto matched = matching::maximum_matching<Index>(
       {
           .rows = p.n,
@@ -750,6 +751,12 @@ std::vector<Index> amd_graph_order(std::vector<std::vector<Index>> adj)
     order.push_back(i);
   }
   return order;
+}
+
+std::uint64_t& matching_count() noexcept
+{
+  thread_local std::uint64_t count = 0;
+  return count;
 }
 
 Status column_order(const Pattern& p,

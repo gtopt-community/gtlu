@@ -128,6 +128,10 @@ struct ColumnOrder
                                   Ordering ordering,
                                   ColumnOrder& out,
                                   Index& index) noexcept;
+/// The maximum matchings run so far by this thread (`structural_rank` and
+/// `column_order`): what the tests count to see that `analyze` does not
+/// repeat one.  Results never depend on it.
+[[nodiscard]] std::uint64_t& matching_count() noexcept;
 /// The approximate minimum-degree elimination order of a symmetric graph
 /// (`adj`: sorted neighbours, no self loop), sparse_lu_pivoting.cpp.
 [[nodiscard]] std::vector<Index> amd_graph_order(

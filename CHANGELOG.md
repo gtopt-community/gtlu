@@ -115,6 +115,10 @@ follows [Semantic Versioning](https://semver.org/).
   differ from those of earlier versions.  A malformed pattern given to
   `structural_rank`, which `analyze` refuses, gives rank 0 with every row
   and column unmatched; it was undefined.
+- `analyze` (builtin) computes the structural rank only when it does not
+  follow from the ordering: a block triangular order that succeeded, or
+  a static order on a zero-free diagonal, proves it full.  Results and
+  errors are unchanged.
 - `BasisLu` dense sweeps (FTRAN L / U, BTRAN U^T / L^T): a zero entry of
   the work vector is skipped without a store; the listed axpy writes
   the position unconditionally and advances the list count on a new

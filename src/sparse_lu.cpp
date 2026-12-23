@@ -432,6 +432,23 @@ void solve2(
 /// sqrt(eps) = 2^-26 exactly: the static-pivot perturbation (Li & Demmel)
 constexpr double k_sqrt_eps = 0x1p-26;
 
+/// Every a_jj is in the pattern (rows ascending in each column): a
+/// complete matching.  The static order alone does not prove one: it also
+/// accepts a diagonal entry that only the fill makes, as in the pattern
+/// {(0,0), (0,1), (0,2), (1,0), (2,0)} of structural rank 2.
+[[nodiscard]] bool zero_free_diagonal(const Pattern& p) noexcept
+{
+  for (Index j = 0; j < p.n; ++j) {
+    if (!std::binary_search(p.row_idx.data() + p.col_ptr[j],
+                            p.row_idx.data() + p.col_ptr[j + 1],
+                            j))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 Status builtin_analyze(const Pattern& p,
                        // the static pivot order needs no pivot option at
                        // analyze; only the declared block pairs shape it
@@ -462,6 +479,7 @@ Status builtin_analyze(const Pattern& p,
         {
           return st2;
         }
+        s->full_rank = opts.ordering != Ordering::natural;
         *index = -1;
       } else {
         return st;
@@ -479,6 +497,7 @@ Status builtin_analyze(const Pattern& p,
       if (st != Status::ok) {
         return st;  // structurally singular: the static order is too
       }
+      s->full_rank = opts.ordering != Ordering::natural;
       if (thr) {
         *out = s.release();
         return Status::ok;
@@ -505,6 +524,7 @@ Status builtin_analyze(const Pattern& p,
       *out = s.release();
       return Status::ok;
     }
+    s->full_rank = s->full_rank || zero_free_diagonal(p);
     if (!starts.empty()) {
       s->block_start.assign(p.n, 0);
       s->u01.assign(p.n, 0);
@@ -2534,6 +2554,7 @@ std::size_t Symbolic::memory_bytes() const noexcept
 
 StructuralRank structural_rank(const Pattern& p)
 {
+  ++detail::matching_count();
   const auto matched = matching::maximum_matching(matching::Pattern<Index> {
       .rows = p.n,
       .cols = p.n,
@@ -2602,6 +2623,13 @@ Expected<SymbolicPtr> analyze(Backend backend,
   void* handle = nullptr;  // NOLINT(misc-const-correctness)
   Index index = -1;
   const auto st = ops->analyze(pattern, opts, &handle, &index);
+  if (st == Status::ok && ops == &k_builtin_ops
+      && static_cast<const BuiltinSymbolic*>(handle)->full_rank)
+  {
+    return std::make_shared<const Symbolic>(
+        backend, std::move(pattern), ops, handle, opts);
+  }
+  // the rank is not known yet, or the message needs the unmatched lists
   const auto sr = structural_rank(pattern);
   const auto rank_note = std::format(
       "structural rank {} of {}; unmatched columns [{}], unmatched rows [{}]",
