@@ -329,7 +329,7 @@ struct BasisLuStats
   /// multiply-adds, result entries); the sum of the solves and updates
   /// (spike, eta entries, U edits, compaction) since the last factor.
   /// Calibrated on the instruction counts of replayed simplex paths: per
-  /// unit 6.0-7.7 for factors, 5.8-9.7 for solves.
+  /// unit 6.6-7.9 for factors, 5.8-9.7 for solves.
   std::int64_t factor_work {0};
   std::int64_t last_solve_work {0};
   std::int64_t solve_work_since_factor {0};
