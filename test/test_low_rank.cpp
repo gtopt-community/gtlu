@@ -317,6 +317,39 @@ TEST_CASE("low-rank update: Numeric::prepare_update and errors")  // NOLINT
   }
 }
 
+TEST_CASE("low-rank update: an overflow off the rows of V")  // NOLINT
+{
+  // A = diag(1, 1e-10, 1, ...), U = 1e300 e_1, V = e_0: A^-1 U overflows
+  // in a row that V does not read
+  const Index n = 6;
+  RawPatternBuilder pb(n);
+  for (Index i = 0; i < n; ++i) {
+    pb.add(i, i);
+  }
+  IndexVector<Index> slot;
+  const Pattern p = pb.finish(slot);
+  std::vector<double> a(static_cast<std::size_t>(n), 1.0);
+  a[1] = 1e-10;
+  auto sym = analyze(Backend::builtin, p);
+  REQUIRE(sym.has_value());
+  Numeric lu(*sym);
+  REQUIRE(lu.factor(a).has_value());
+  for (const Index r : {1, 2}) {
+    std::vector<double> u(
+        static_cast<std::size_t>(n) * static_cast<std::size_t>(r), 0.0);
+    std::vector<double> v(u.size(), 0.0);
+    u[1] = 1e300;
+    v[0] = 1.0;
+    if (r == 2) {
+      u[static_cast<std::size_t>(n) + 3] = 1.0;
+      v[static_cast<std::size_t>(n) + 3] = 1.0;
+    }
+    const auto upd = lu.prepare_update(u, v, r);
+    // refused with an error or as singular, never a usable update
+    CHECK((!upd.has_value() || upd->status() == Status::singular));
+  }
+}
+
 // ====================================================================
 // DC networks
 // ====================================================================

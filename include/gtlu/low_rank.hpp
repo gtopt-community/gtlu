@@ -177,6 +177,8 @@ private:
   LowRankOptions m_opts_ {};
   /// U, V, Z = A^-1 U and (lazily) Y = A^-T V, n x r column major
   std::vector<double> m_u_ {}, m_v_ {}, m_z_ {}, m_y_ {};
+  /// the rows of U and V with a nonzero: an outage has two or four of n
+  std::vector<Index> m_u_rows_ {}, m_v_rows_ {};
   /// C = I + V^T Z: its LU with partial pivoting (row-major r x r, the
   /// pivot rows) and its explicit inverse
   std::array<double,
