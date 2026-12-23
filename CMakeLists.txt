@@ -56,7 +56,8 @@ add_library(gtlu
   src/eigs.cpp
   src/rect_pattern.cpp
   src/sparse_qr.cpp
-  src/rect_lu.cpp)
+  src/rect_lu.cpp
+  src/matching/matching.cpp)
 add_library(gtopt-lu::gtlu ALIAS gtlu)
 target_compile_features(gtlu PUBLIC cxx_std_26)
 set_target_properties(gtlu PROPERTIES
@@ -118,7 +119,8 @@ if(GTLU_INSTALL)
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-  install(DIRECTORY include/gtlu DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(DIRECTORY include/gtlu DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    PATTERN ".clang-format" EXCLUDE)
   install(EXPORT gtopt-luTargets
     NAMESPACE gtopt-lu::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/gtopt-lu)
@@ -212,6 +214,24 @@ if(GTLU_BUILD_TESTS)
     add_test(NAME gtlu_sparse_solve_alloc_test COMMAND gtlu_sparse_solve_alloc_test)
   endif()
 
+  # the matching module's own tests (standard library only; they replace
+  # the global operator new to count allocations).  The second build
+  # changes side and discards in every phase, which small patterns would
+  # otherwise not reach.
+  add_executable(gtlu_matching_test test/matching/test_matching.cpp)
+  target_link_libraries(gtlu_matching_test PRIVATE gtopt-lu::gtlu)
+  add_executable(gtlu_matching_eager_test test/matching/test_matching.cpp
+    src/matching/matching.cpp)
+  target_include_directories(gtlu_matching_eager_test PRIVATE
+    "${PROJECT_SOURCE_DIR}/include")
+  target_compile_features(gtlu_matching_eager_test PRIVATE cxx_std_26)
+  target_compile_definitions(gtlu_matching_eager_test PRIVATE GTLU_MATCHING_EAGER)
+  foreach(name IN ITEMS gtlu_matching_test gtlu_matching_eager_test)
+    target_compile_options(${name} PRIVATE ${GTLU_WARNING_FLAGS}
+      "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
+    add_test(NAME ${name} COMMAND ${name})
+  endforeach()
+
   # tests that need a process of their own (they drive process-wide
   # state, the backend registry): one executable per file
   file(GLOB GTLU_ISOLATED_TEST_SOURCES CONFIGURE_DEPENDS
@@ -262,6 +282,10 @@ endif()
 # ---- benchmark ----
 if(GTLU_BUILD_BENCH)
   add_subdirectory(bench)  # docs/benchmarks.md
+  # the matching module alone, on generated patterns
+  add_executable(gtlu_matching_bench bench/matching/bench_matching.cpp)
+  target_link_libraries(gtlu_matching_bench PRIVATE gtopt-lu::gtlu)
+  target_compile_options(gtlu_matching_bench PRIVATE ${GTLU_WARNING_FLAGS})
   # band LU vs sparse LU (+ RCM): the crossover and the banded index
   add_executable(gtlu_band_bench bench/gtlu_band_bench.cpp)
   target_include_directories(gtlu_band_bench PRIVATE "${PROJECT_SOURCE_DIR}/test")

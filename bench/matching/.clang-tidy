@@ -1,0 +1,10 @@
+---
+# Standard library only, printf output.
+InheritParentConfig: true
+Checks: >
+  -bugprone-argument-comment,
+  -bugprone-misplaced-widening-cast,
+  -bugprone-unchecked-string-to-number-conversion,
+  -cppcoreguidelines-pro-type-vararg,
+  -modernize-use-std-print,
+  -readability-math-missing-parentheses

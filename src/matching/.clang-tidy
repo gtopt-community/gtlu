@@ -1,0 +1,8 @@
+---
+# The matching module keeps its own style (docs/matching.md): short-lived
+# solver objects with reference members, a `typename` that C++20 allows to omit.
+InheritParentConfig: true
+Checks: >
+  -cppcoreguidelines-avoid-const-or-ref-data-members,
+  -readability-redundant-typename,
+  -readability-suspicious-call-argument
