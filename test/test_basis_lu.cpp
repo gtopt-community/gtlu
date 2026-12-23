@@ -14,6 +14,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1727,7 +1728,7 @@ TEST_CASE("BasisLu: the row eta from the BTRAN of the leaving row")  // NOLINT
     auto b = random_basis(800, 0.6, 4, 71);
     for (Index j = 0; j < b.m; ++j) {
       for (double& a : b.cols[ux(j)].vals) {
-        a *= j % 3 == 0 ? 1e3 : (j % 3 == 1 ? 1e-3 : 1.0);
+        a *= std::array {1e3, 1e-3, 1.0}[ux(j % 3)];
       }
     }
     b.build();
