@@ -516,6 +516,8 @@ struct Options  // NOLINT(clang-analyzer-optin.performance.Padding)
   /// threshold pivoting (`ordering`, `threshold_u`) instead of failing;
   /// later refactors keep those pivots and re-pivot themselves when they
   /// fail (static order first).  Still the builtin LU, no other backend.
+  /// The first factor that falls back computes the column order and
+  /// allocates the threshold factors.
   /// `NumericStats::last_threshold_fallback` / `threshold_fallbacks`.
   /// false (default): a static failure is returned, as before.
   bool threshold_fallback {false};

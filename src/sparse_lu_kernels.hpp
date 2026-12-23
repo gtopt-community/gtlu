@@ -1027,6 +1027,9 @@ Status threshold_factor_of(const BuiltinSymbolic& s,
   f.tf_valid = false;
   f.perturbations = 0;
   f.nblocks = 0;
+  if (const auto st = threshold_order(s, *index); st != Status::ok) {
+    return st;
+  }
   if (f.scaled) {
     equilibrate_values<T>(s.pattern, values, f.r.data(), f.c.data());
   }

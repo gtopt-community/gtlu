@@ -16,10 +16,14 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 
 #include <gtlu/sparse_lu.hpp>
 #include <gtlu/sparse_lu_backend.hpp>
+
+#include "sparse_lu_nodes.hpp"
 
 namespace gtlu::detail
 {
@@ -36,7 +40,13 @@ struct BuiltinSymbolic : BuiltinRows
   /// equilibration needs it (the factor entry points get only values).
   Pivoting pivoting {Pivoting::static_order};
   Scaling scaling {Scaling::none};
-  ColumnOrder order {};
+  /// The fallback's `order` on an analysed static structure is computed
+  /// by the first factor that needs it (`threshold_order`): most
+  /// matrices never do, and it costs as much as the rest of `analyze`.
+  mutable ColumnOrder order {};
+  Ordering ordering {Ordering::btf_amd};
+  mutable std::mutex order_mutex {};
+  mutable std::atomic<bool> order_ready {false};
   Pattern pattern {};
   /// Options::threshold_fallback (static order): `order` is computed too;
   /// `static_ok` false when the static structure failed (a structurally
@@ -51,7 +61,18 @@ struct BuiltinSymbolic : BuiltinRows
   /// (sparse_lu_block.cpp); `order` and `pattern` are its scalar
   /// threshold fallback.  nullptr: the scalar paths only.
   std::shared_ptr<const BlockSymbolic> block {};
+  /// The node schedule of the static rows (sparse_lu_nodes.hpp; without
+  /// declared block pairs); `has_nodes` false: the row kernels only.
+  /// The entry i + 1 of the first row of a node is then the last one of
+  /// its row of U: `u_col` is not sorted there.
+  NodePlan nodes {};
+  bool has_nodes {false};
 };
+
+/// Makes `s.order` available; any number of threads may call it.  A
+/// failure leaves it as it was: the next call tries again.
+[[nodiscard]] Status threshold_order(const BuiltinSymbolic& s,
+                                     Index& index) noexcept;
 
 /// The builtin symbolic object of `sym`, nullptr for another backend.
 [[nodiscard]] inline const BuiltinSymbolic* builtin_symbolic(

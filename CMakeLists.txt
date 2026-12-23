@@ -35,6 +35,7 @@ add_library(gtlu
   src/band_lu.cpp
   src/executor.cpp
   src/sparse_lu.cpp
+  src/sparse_lu_nodes.cpp
   src/sparse_lu_parallel.cpp
   src/sparse_lu_pivoting.cpp
   src/sparse_lu_complex.cpp

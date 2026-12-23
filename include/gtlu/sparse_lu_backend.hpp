@@ -203,6 +203,8 @@ struct ThresholdParams
                                       IndexVector<double>& u,
                                       IndexVector<double>& d,
                                       Index& index) noexcept;
+struct NodePlan;  // src/sparse_lu_nodes.hpp
+struct NodeFactors;
 /// A read-only view of the builtin factors of one `Numeric`, for the
 /// kernels that solve with them outside the backend table (the
 /// multi-right-hand-side and low-rank update solves, multi_rhs.cpp):
@@ -227,12 +229,22 @@ struct FactorView
   /// 2x2 block pivots in the last factor: the scalar view above does not
   /// describe the factors (the multi-RHS kernels refuse it)
   bool block_pivots {false};
+  /// The same factors on the node schedule (src/sparse_lu_nodes.hpp), the
+  /// faster form for whole sweeps; nullptr: not held in it
+  const NodePlan* nodes {nullptr};
+  const NodeFactors* node_values {nullptr};
 };
 /// The view of `numeric` (a builtin numeric handle of `sym`, factored):
 /// true and `out` filled, or false (another backend, no handle).
+/// `values` false: the values l / u / d may be read only after
+/// `builtin_row_values`, when `out.nodes` is set.
 [[nodiscard]] bool builtin_factor_view(const Symbolic& sym,
                                        const void* numeric,
-                                       FactorView& out) noexcept;
+                                       FactorView& out,
+                                       bool values = true) noexcept;
+/// Fills l / u / d of a view taken without values (any thread; once per
+/// factor).
+void builtin_row_values(const Symbolic& sym, const void* numeric) noexcept;
 /// The builtin backend's table (sparse_lu.cpp).
 [[nodiscard]] const Symbolic::Ops* builtin_ops() noexcept;
 /// Eigen's table, or nullptr when built without Eigen.
