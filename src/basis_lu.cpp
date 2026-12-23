@@ -661,6 +661,7 @@ void BasisLu::factor_begin()
   m_fwork_mk_ = 0;
   m_kn_ = 0;
   m_spike_valid_ = false;
+  m_row_slot_ = -1;
   m_n_updates_ = 0;
   m_update_ = m_opts_.update;
   m_def_slots_.clear();
@@ -1909,6 +1910,8 @@ std::size_t BasisLu::memory_bytes() const noexcept
   add(m_moved_to_);
   add(m_eta_reads_);
   add(m_eta_head_);
+  add(m_row_idx_);
+  add(m_row_val_);
   add(m_due_bits_);
   add(m_spike_.index);
   add(m_spike_.array);
