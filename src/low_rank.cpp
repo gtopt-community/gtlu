@@ -62,6 +62,25 @@ constexpr double k_inf = std::numeric_limits<double>::infinity();
       + (static_cast<std::ptrdiff_t>(c) * static_cast<std::ptrdiff_t>(n));
 }
 
+/// The rows of `m` (n x r column major) with a nonzero, ascending.
+void nonzero_rows(const std::vector<double>& m,
+                  Index n,
+                  Index r,
+                  std::vector<Index>& out)
+{
+  out.clear();
+  out.reserve(static_cast<std::size_t>(n));
+  for (Index i = 0; i < n; ++i) {
+    bool any = false;
+    for (Index c = 0; c < r; ++c) {
+      any = any || m[static_cast<std::size_t>(at(i, c, n))] != 0.0;
+    }
+    if (any) {
+      out.push_back(i);
+    }
+  }
+}
+
 /// op(A)^-1 for the r columns of `x` (n x r, in place), through the
 /// sparse right-hand-side path when the columns are mostly zero (a
 /// branch incidence vector: 2 entries), else the dense block.
@@ -199,6 +218,8 @@ Expected<> MultiSolver::finish_update(LowRankUpdate& up,
   try {
     up.m_z_.assign(up.m_u_.begin(), up.m_u_.end());
     up.m_y_.clear();  // A^-T V: on the first transpose solve
+    nonzero_rows(up.m_u_, n, r, up.m_u_rows_);
+    nonzero_rows(up.m_v_, n, r, up.m_v_rows_);
     if (!up.m_lane_) {
       up.m_lane_ = std::make_unique<detail::MrhsLane>();
     }
@@ -229,7 +250,7 @@ Expected<> MultiSolver::finish_update(LowRankUpdate& up,
     for (Index j = 0; j < r; ++j) {
       double acc = i == j ? 1.0 : 0.0;
       double mag = i == j ? 1.0 : 0.0;
-      for (Index k = 0; k < n; ++k) {
+      for (const Index k : up.m_v_rows_) {
         const double vk = up.m_v_[static_cast<std::size_t>(at(k, i, n))];
         const double zk = up.m_z_[static_cast<std::size_t>(at(k, j, n))];
         acc += vk * zk;
@@ -238,6 +259,11 @@ Expected<> MultiSolver::finish_update(LowRankUpdate& up,
       c[cidx(i, j, r)] = acc;
       s[cidx(i, j, r)] = mag;
     }
+  }
+  // an overflow in Z outside the rows of V: singular, as if C saw it
+  if (!std::ranges::all_of(up.m_z_, [](double z) { return std::isfinite(z); }))
+  {
+    c[0] = std::numeric_limits<double>::quiet_NaN();
   }
   // ‖C‖1 before the LU overwrites it
   double c_norm1 = 0.0;
@@ -415,12 +441,13 @@ void LowRankUpdate::apply_correction(const double* x0,
   const Index n = m_n_;
   const Index r = m_r_;
   const std::vector<double>& w = transpose ? m_u_ : m_v_;
+  const std::vector<Index>& rows = transpose ? m_u_rows_ : m_v_rows_;
   const std::vector<double>& z = transpose ? m_y_ : m_z_;
   std::array<double, k_max_update_rank> t {};
   for (Index c = 0; c < r; ++c) {
     double acc = 0.0;
     const double* wc = w.data() + at(0, c, n);
-    for (Index i = 0; i < n; ++i) {
+    for (const Index i : rows) {
       acc += wc[i] * x0[i];
     }
     t[static_cast<std::size_t>(c)] = acc;

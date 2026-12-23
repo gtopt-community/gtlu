@@ -14,7 +14,6 @@
  * symbolic union of the pairs; option validation.
  */
 
-#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -130,21 +129,6 @@ Options with_pairs(std::vector<Index> starts, std::int32_t refine = 0)
   };
 }
 
-bool same_bits(const std::vector<double>& a, const std::vector<double>& b)
-{
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (std::size_t i = 0; i < a.size(); ++i) {
-    if (std::bit_cast<std::uint64_t>(a[i])
-        != std::bit_cast<std::uint64_t>(b[i]))
-    {
-      return false;
-    }
-  }
-  return true;
-}
-
 double berr(const Mat& m,
             const std::vector<double>& x,
             const std::vector<double>& b,
@@ -223,7 +207,9 @@ TEST_CASE("sparse LU block pivots: no pairs is the LU of before")  // NOLINT
 TEST_CASE("sparse LU block pivots: unused pairs change no value")  // NOLINT
 {
   // diagonally dominant: every scalar pivot passes, no block is used;
-  // the solves equal those without pairs bit for bit
+  // the solves equal those without pairs up to the order of the sums in
+  // a row (the node schedule of the plain factor ends a row of U with
+  // the entry next to the diagonal, the pairs need it first)
   std::mt19937 rng(9U);  // NOLINT(bugprone-random-generator-seed)
   std::uniform_real_distribution<double> val(-1.0, 1.0);
   std::uniform_real_distribution<double> unit(0.0, 1.0);
@@ -257,7 +243,9 @@ TEST_CASE("sparse LU block pivots: unused pairs change no value")  // NOLINT
       auto x1 = b;
       REQUIRE((transpose ? n0.solve_transpose(x0) : n0.solve(x0)).has_value());
       REQUIRE((transpose ? n1.solve_transpose(x1) : n1.solve(x1)).has_value());
-      CHECK(same_bits(x0, x1));
+      for (Index i = 0; i < n; ++i) {
+        CHECK(std::abs(x0[ux(i)] - x1[ux(i)]) <= 1e-15 * n);
+      }
     }
   }
 }

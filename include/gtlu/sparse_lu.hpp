@@ -30,7 +30,9 @@
  * solve, nothing per nonzero); no call copies or converts the matrix;
  * after the first `factor` the builtin backend and KLU allocate
  * nothing (SuperLU's dgstrf and Eigen's factorize allocate internally:
- * reported by the bake-off).
+ * reported by the bake-off).  Two things are built on first use, once
+ * per `Symbolic`: the column order of `Options::threshold_fallback` and
+ * the schedule of transposed solves (after 16 transposed columns).
  *
  * Thread-safety contract: no backend keeps global or static mutable
  * state.  The only process-wide object is the registry of backends: the
@@ -325,7 +327,7 @@ enum class Pivoting : std::uint8_t
 enum class Ordering : std::uint8_t
 {
   natural,  ///< the caller's column order, diagonal preferred
-  /// block triangular form: a maximum transversal (zero-free diagonal)
+  /// block triangular form: a maximum matching (zero-free diagonal)
   /// and Tarjan's strongly connected components, the blocks in upper
   /// block-triangular order and the matched row preferred.  A nearly
   /// triangular matrix (an LP basis) becomes 1x1 blocks with no fill.
@@ -516,6 +518,8 @@ struct Options  // NOLINT(clang-analyzer-optin.performance.Padding)
   /// threshold pivoting (`ordering`, `threshold_u`) instead of failing;
   /// later refactors keep those pivots and re-pivot themselves when they
   /// fail (static order first).  Still the builtin LU, no other backend.
+  /// The first factor that falls back computes the column order and
+  /// allocates the threshold factors.
   /// `NumericStats::last_threshold_fallback` / `threshold_fallbacks`.
   /// false (default): a static failure is returned, as before.
   bool threshold_fallback {false};
@@ -664,11 +668,11 @@ private:
 
 using SymbolicPtr = std::shared_ptr<const Symbolic>;
 
-/// The structural rank of a pattern: the size of a maximum transversal
-/// (a maximum matching of rows to columns over the entries, explicit
-/// zeros included), and the rows / columns no maximum matching covers
-/// (ascending; one maximum matching's, so a valid diagnosis: no value
-/// can make A nonsingular while those stay as they are).
+/// The structural rank of a pattern: the size of a maximum matching of
+/// rows to columns over the entries (explicit zeros included), and the rows /
+/// columns no maximum matching covers (ascending; one maximum matching's, so a
+/// valid diagnosis: no value can make A nonsingular while those stay as they
+/// are).
 struct StructuralRank
 {
   Index rank {0};
@@ -676,9 +680,9 @@ struct StructuralRank
   std::vector<Index> unmatched_cols {};
 };
 
-/// The structural rank of `p` (Duff's MC21: depth-first augmenting
-/// paths with the cheap-assignment lookahead; O(nnz) when the diagonal
-/// is full, O(n·nnz) at worst).  `p` must be well formed (see `analyze`).
+/// The structural rank of `p` (Hopcroft-Karp, <gtlu/matching/matching.hpp>:
+/// O(nnz) when the diagonal is full, O((n + nnz) sqrt(n)) at worst).  `p`
+/// must be well formed (see `analyze`).
 [[nodiscard]] StructuralRank structural_rank(const Pattern& p);
 
 /// Analyse `pattern` with `backend`.  `invalid` for a malformed pattern

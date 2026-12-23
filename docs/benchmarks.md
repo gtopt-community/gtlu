@@ -449,7 +449,7 @@ A rank-deficient A must be reported.  A silent result is a FAIL.
 
 | Stage | What gtlu guarantees |
 |-------|----------------------|
-| `analyze` | A structurally singular pattern (structural rank r < n; maximum matching after Duff's MC21 [7]) fails with `Status::singular`.  The message gives "structural rank r of n" and up to 8 unmatched rows and columns, and `col` is the first unmatched column.  When the backend's own analysis fails, the structural diagnosis is appended to its message. |
+| `analyze` | A structurally singular pattern (structural rank r < n; maximum matching, `docs/matching.md` [7]) fails with `Status::singular`.  The message gives "structural rank r of n" and up to 8 unmatched rows and columns, and `col` is the first unmatched column.  When the backend's own analysis fails, the structural diagnosis is appended to its message. |
 | `factor`, `refactor` | A pivot below `pivot_tolerance` (relative to its column) fails with `Status::singular` (builtin, KLU, SuperLU) or `Status::tiny_pivot` (Eigen), with the column.  A refactor that turns singular is reported; the `Numeric` stays defined: a later `factor` with good values works. |
 | `factor` with `pivot_perturbation` | Tiny pivots are replaced and counted in `stats().last_perturbations`.  The refined solve then checks the residual and refuses a b that is not in the range of A, with `Status::singular` when ‖r‖∞ > sqrt(eps)·‖b‖∞. |
 | `solve` | A NaN or Inf in b gives `Status::invalid_value` with the entry, and b is left as given.  A non-finite solution (overflow) gives `Status::failed`.  `solve` never returns ok with a non-finite x. |
@@ -532,9 +532,9 @@ tools/bench_compare.py --base A/ --cand B/ [--require-improvement] \
 6. M. Arioli, J. W. Demmel and I. S. Duff, "Solving sparse linear systems
    with sparse backward error", *SIAM J. Matrix Anal. Appl.* 10 (1989)
    165–190. <https://doi.org/10.1137/0610013>
-7. I. S. Duff, "On algorithms for obtaining a maximum transversal",
-   *ACM Trans. Math. Softw.* 7 (1981) 315–330.
-   <https://doi.org/10.1145/355958.355963>
+7. J. E. Hopcroft and R. M. Karp, "An n^{5/2} algorithm for maximum
+   matchings in bipartite graphs", *SIAM J. Comput.* 2 (1973) 225–231.
+   <https://doi.org/10.1137/0202019>
 8. P.-Å. Wedin, "Perturbation theory for pseudo-inverses", *BIT* 13
    (1973) 217–232. <https://doi.org/10.1007/BF01933494>
 9. Å. Björck and T. Elfving, "Algorithms for confluent Vandermonde

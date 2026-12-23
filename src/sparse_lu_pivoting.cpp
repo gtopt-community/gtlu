@@ -17,8 +17,8 @@
  * UMFPACK.  The result is handed over in the row layout of the static
  * up-looking kernel (sparse_lu.cpp), which then refactors and solves:
  * the fill of a fixed pivot order is the same whichever way it is
- * computed.  The block triangular form is a maximum transversal
- * (I. S. Duff, ACM TOMS 7, 1981) and Tarjan's strongly connected
+ * computed.  The block triangular form is a maximum matching
+ * (matching.hpp) and Tarjan's strongly connected
  * components (SIAM J. Comput. 1, 1972), the order of KLU's BTF step
  * (T. A. Davis and E. Palamadai Natarajan, ACM TOMS 37(3), 2010).
  * Everything is iterative (no recursion: depth n on a chain).
@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include <gtlu/matching/matching.hpp>
 #include <gtlu/sparse_lu.hpp>
 #include <gtlu/sparse_lu_backend.hpp>
 
@@ -57,75 +58,36 @@ void natural_order(Index n, ColumnOrder& out)
   out.largest_block = n;
 }
 
-/// Maximum transversal: col_row[j] = the row matched to column j, by
-/// augmenting paths from each column in turn (MC21), each first trying
-/// a cheap unmatched row of the column it reaches.  Returns the first
-/// column left unmatched (structurally singular), or -1.
-Index max_transversal(const Pattern& p, IndexVector<Index>& col_row)
+/// The partners of a maximum matching of the columns of `p` to its rows
+/// (matching.hpp): col_row[j] is the row of column j.  `singular`, with
+/// the first column left over in `index`, unless every column has one.
+Status match_columns(const Pattern& p,
+                     IndexVector<Index>& col_row,
+                     Index& index)
 {
-  const Index n = p.n;
-  const Index* cp = p.col_ptr.data();
-  const Index* ri = p.row_idx.data();
-  IndexVector<Index> row_col(n, -1);  // row -> matched column
-  IndexVector<Index> cheap(n, 0);
-  IndexVector<Index> seen(n, -1);  // column visited in search k
-  IndexVector<Index> js(n, 0);  // DFS stack: column
-  IndexVector<Index> is(n, 0);  // the row taken at that level
-  IndexVector<Index> ps(n, 0);  // resume point in the column
-  for (Index j = 0; j < n; ++j) {
-    cheap[j] = cp[j];
+  col_row.resize(p.n);
+  IndexVector<Index> row_col(p.n);
+  matching::Workspace<Index> workspace;
+  ++matching_count();
+  const auto matched = matching::maximum_matching<Index>(
+      {
+          .rows = p.n,
+          .cols = p.n,
+          .col_ptr = p.col_ptr.std(),
+          .row_idx = p.row_idx.std(),
+      },
+      col_row.std(),
+      row_col.std(),
+      workspace);
+  if (!matched.ok()) {
+    return Status::invalid;
   }
-  for (Index k = 0; k < n; ++k) {
-    Index head = 0;
-    js[0] = k;
-    bool found = false;
-    while (head >= 0) {
-      const Index j = js[head];
-      if (seen[j] != k) {
-        seen[j] = k;
-        Index t = cheap[j];
-        for (; t < cp[j + 1]; ++t) {
-          if (row_col[ri[t]] < 0) {
-            found = true;
-            is[head] = ri[t];
-            ++t;
-            break;
-          }
-        }
-        cheap[j] = t;
-        if (found) {
-          break;
-        }
-        ps[head] = cp[j];
-      }
-      bool pushed = false;
-      for (Index t = ps[head]; t < cp[j + 1]; ++t) {
-        const Index jj = row_col[ri[t]];
-        if (jj < 0 || seen[jj] == k) {
-          continue;
-        }
-        ps[head] = t + 1;
-        is[head] = ri[t];
-        js[++head] = jj;
-        pushed = true;
-        break;
-      }
-      if (!pushed) {
-        --head;
-      }
-    }
-    if (!found) {
-      return k;
-    }
-    for (Index h = head; h >= 0; --h) {
-      row_col[is[h]] = js[h];
-    }
+  if (matched.cardinality == p.n) {
+    return Status::ok;
   }
-  col_row.assign(n, -1);
-  for (Index i = 0; i < n; ++i) {
-    col_row[row_col[i]] = i;
-  }
-  return -1;
+  index = static_cast<Index>(std::ranges::find(col_row, matching::unmatched)
+                             - col_row.begin());
+  return Status::singular;  // structurally: no zero-free diagonal
 }
 
 /// Tarjan's SCCs of the graph j -> (the column matched to row i) for
@@ -791,6 +753,12 @@ std::vector<Index> amd_graph_order(std::vector<std::vector<Index>> adj)
   return order;
 }
 
+std::uint64_t& matching_count() noexcept
+{
+  thread_local std::uint64_t count = 0;
+  return count;
+}
+
 Status column_order(const Pattern& p,
                     Ordering ordering,
                     ColumnOrder& out,
@@ -802,9 +770,8 @@ Status column_order(const Pattern& p,
       return Status::ok;
     }
     IndexVector<Index> col_row;
-    if (const Index bad = max_transversal(p, col_row); bad >= 0) {
-      index = bad;
-      return Status::singular;  // structurally: no zero-free diagonal
+    if (const Status st = match_columns(p, col_row, index); st != Status::ok) {
+      return st;
     }
     IndexVector<Index> block_ptr;
     btf_blocks(p, col_row, out, block_ptr);

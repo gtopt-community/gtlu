@@ -31,6 +31,8 @@
 #include <gtlu/sparse_lu.hpp>
 #include <gtlu/sparse_lu_backend.hpp>
 
+#include "../src/sparse_lu_builtin.hpp"
+
 using namespace gtlu;
 
 // inside the layer's namespace: no using-directive leaks into the
@@ -270,11 +272,15 @@ TEST_CASE("sparse LU: the builtin symbolic holds no growth slack")  // NOLINT
         (un + 1) + (2 * nnz) + (2 * (un + 1)) + (2 * (un - 1));
     const std::size_t pattern_bytes = sizeof(Index) * ((un + 1) + nnz);
     const auto bytes = (*sym)->memory_bytes();
+    // a chain has no pairs of rows, so no node schedule
+    const auto* own = detail::builtin_symbolic(**sym);
+    REQUIRE(own != nullptr);
+    CHECK(!own->has_nodes);
     CHECK(bytes >= pattern_bytes + (sizeof(Index) * indices_exact));
     // without shrink_to_fit the doubling growth leaves up to ~n slack
     // entries in each of l_col / u_col
-    CHECK(bytes <= sizeof(Symbolic) + pattern_bytes
-              + (sizeof(Index) * indices_exact) + 512);
+    CHECK(bytes <= sizeof(Symbolic) + sizeof(detail::BuiltinSymbolic)
+              + pattern_bytes + (sizeof(Index) * indices_exact) + 512);
   }
 }
 

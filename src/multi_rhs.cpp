@@ -52,6 +52,7 @@
 #include <gtlu/sparse_lu_backend.hpp>
 
 #include "multi_rhs_detail.hpp"
+#include "sparse_lu_nodes.hpp"
 
 namespace gtlu
 {
@@ -67,7 +68,8 @@ std::size_t MrhsPlan::bytes() const noexcept
   return sizeof(MrhsPlan)
       + (sizeof(Index)
          * (pinv.std().capacity() + qinv.std().capacity()
-            + lc_ptr.std().capacity() + lc_row.std().capacity()));
+            + (lower ? lower->ptr.std().capacity() + lower->row.std().capacity()
+                     : 0)));
 }
 
 bool plan_current(const MrhsPlan& plan) noexcept
@@ -76,7 +78,8 @@ bool plan_current(const MrhsPlan& plan) noexcept
       && plan.lu->factor_generation() == plan.generation;
 }
 
-Expected<std::shared_ptr<const MrhsPlan>> make_plan(const Numeric& lu)
+Expected<std::shared_ptr<const MrhsPlan>> make_plan(const Numeric& lu,
+                                                    const MrhsPlan* previous)
 {
   if (!lu.factored() || !lu.symbolic()) {
     return std::unexpected(Error {
@@ -85,7 +88,9 @@ Expected<std::shared_ptr<const MrhsPlan>> make_plan(const Numeric& lu)
     });
   }
   auto plan = std::make_shared<MrhsPlan>();
-  if (!builtin_factor_view(*lu.symbolic(), lu.handle(), plan->f)) {
+  if (!builtin_factor_view(
+          *lu.symbolic(), lu.handle(), plan->f, /*values=*/false))
+  {
     return std::unexpected(Error {
         .status = Status::unavailable,
         .message =
@@ -115,26 +120,35 @@ Expected<std::shared_ptr<const MrhsPlan>> make_plan(const Numeric& lu)
       plan->qinv[f.q[k]] = k;
     }
   }
+  plan->symbolic = lu.symbolic();
+  if (previous != nullptr && previous->symbolic == plan->symbolic
+      && previous->f.prow == nullptr && f.prow == nullptr)
+  {
+    plan->lower = previous->lower;  // the static order: the same L
+    return std::shared_ptr<const MrhsPlan> {std::move(plan)};
+  }
+  auto lower = std::make_shared<MrhsPlan::LowerColumns>();
   // L by columns (pattern only): a counting transpose of its rows
-  plan->lc_ptr.assign(n + 1, 0);
+  lower->ptr.assign(n + 1, 0);
   for (Index i = 0; i < n; ++i) {
     for (Index p = f.l_ptr[i]; p < f.l_ptr[i + 1]; ++p) {
-      ++plan->lc_ptr[f.l_col[p] + 1];
+      ++lower->ptr[f.l_col[p] + 1];
     }
   }
   for (Index j = 0; j < n; ++j) {
-    plan->lc_ptr[j + 1] += plan->lc_ptr[j];
+    lower->ptr[j + 1] += lower->ptr[j];
   }
-  plan->lc_row.assign(plan->lc_ptr[n], 0);
+  lower->row.assign(lower->ptr[n], 0);
   IndexVector<Index> next(n, 0);
   for (Index j = 0; j < n; ++j) {
-    next[j] = plan->lc_ptr[j];
+    next[j] = lower->ptr[j];
   }
   for (Index i = 0; i < n; ++i) {
     for (Index p = f.l_ptr[i]; p < f.l_ptr[i + 1]; ++p) {
-      plan->lc_row[next[f.l_col[p]]++] = i;  // rows ascending per column
+      lower->row[next[f.l_col[p]]++] = i;  // rows ascending per column
     }
   }
+  plan->lower = std::move(lower);
   return std::shared_ptr<const MrhsPlan> {std::move(plan)};
 }
 
@@ -438,13 +452,59 @@ void scatter(const Index* map,
   }
 }
 
+/// Doubles of a block that a private cache holds (512 KiB).  A block of
+/// 16 or 32 columns that fits is faster on the rows one by one: its inner
+/// loops are long enough and the pairs would not fit in the registers.
+constexpr std::int64_t k_wide_block = 65536;
+
+[[nodiscard]] bool by_nodes(const FactorView& f, Index width) noexcept
+{
+  return f.nodes != nullptr
+      && (width <= 8 || std::int64_t {f.n} * width > k_wide_block);
+}
+
+/// l / u / d of the view, before a sweep by rows
+void row_values(const MrhsPlan& plan) noexcept
+{
+  builtin_row_values(*plan.symbolic, plan.lu->handle());
+}
+
+/// (D + U) x = W on all rows
 template<int KB>
-void sweeps(const FactorView& f, double* w, bool transpose) noexcept
+void backward_all(const FactorView& f, double* w) noexcept
+{
+  if (by_nodes(f, KB)) {
+    node_backward_block(*f.nodes, *f.node_values, w, KB);
+  } else {
+    backward_u<KB>(f, w, nullptr, f.n);
+  }
+}
+
+/// `by_columns`: the schedule of transposed sweeps, or nullptr.
+template<int KB>
+void sweeps(const FactorView& f,
+            double* w,
+            bool transpose,
+            const TransposePlan* by_columns) noexcept
 {
   const Index n = f.n;
-  if (transpose) {
+  if (by_columns != nullptr) {
+    if constexpr (KB == 1) {
+      node_solve_transpose(*by_columns, *f.node_values, w);
+    } else {
+      node_solve_transpose_block(*by_columns, *f.node_values, w, KB);
+    }
+  } else if (KB == 1 && transpose && f.nodes != nullptr) {
+    node_solve_transpose(*f.nodes, *f.node_values, w);
+  } else if (transpose) {
     forward_ut<KB>(f, w, nullptr, n);
     backward_lt<KB>(f, w, nullptr, n, nullptr, 0);
+  } else if (by_nodes(f, KB)) {
+    if constexpr (KB == 1) {
+      node_solve(*f.nodes, *f.node_values, w);
+    } else {
+      node_solve_block(*f.nodes, *f.node_values, w, KB);
+    }
   } else {
     forward_l<KB>(f, w, nullptr, n);
     backward_u<KB>(f, w, nullptr, n);
@@ -457,7 +517,8 @@ void dense_impl(const FactorView& f,
                 double* b,
                 Index kb,
                 Index ld,
-                bool transpose) noexcept
+                bool transpose,
+                const TransposePlan* by_columns) noexcept
 {
   const Index n = f.n;
   // A: y_k = rs_k b_{prow_k}; A^T: z_k = cs_k b_{q_k}
@@ -466,7 +527,8 @@ void dense_impl(const FactorView& f,
   const Index* out_map = transpose ? f.prow : f.q;
   const double* out_scale = transpose ? f.rs : f.cs;
   if (KB == 1 && in_map == nullptr && in_scale == nullptr) {
-    sweeps<1>(f, b, transpose);  // one column, no P / R / C: in place
+    sweeps<1>(
+        f, b, transpose, by_columns);  // one column, no P / R / C: in place
     return;
   }
   double* w = lane.w.data();
@@ -475,7 +537,7 @@ void dense_impl(const FactorView& f,
   } else {
     gather<KB, false>(in_map, in_scale, b, ld, kb, w, n);
   }
-  sweeps<KB>(f, w, transpose);
+  sweeps<KB>(f, w, transpose, by_columns);
   if (kb == KB) {
     scatter<KB, true>(out_map, out_scale, w, b, ld, kb, n);
   } else {
@@ -558,8 +620,8 @@ void sparse_impl(const MrhsPlan& plan,
   if (transpose) {
     reach_of(f.u_ptr, f.u_col, lane.mark, stamp, lane.list, lane.stack);
   } else {
-    reach_of(plan.lc_ptr.data(),
-             plan.lc_row.data(),
+    reach_of(plan.lower->ptr.data(),
+             plan.lower->row.data(),
              lane.mark,
              stamp,
              lane.list,
@@ -584,7 +646,7 @@ void sparse_impl(const MrhsPlan& plan,
     if (transpose) {
       backward_lt<KB>(f, w, nullptr, n, nullptr, 0);
     } else {
-      backward_u<KB>(f, w, nullptr, n);
+      backward_all<KB>(f, w);
     }
     for (Index k = 0; k < n; ++k) {
       const Index dst = out_map != nullptr ? out_map[k] : k;
@@ -608,7 +670,7 @@ void sparse_impl(const MrhsPlan& plan,
       backward_lt<KB>(f, w, out.closure, out.nclosure, out.cmark, out.cstamp);
     }
   } else if (dense_bwd) {
-    backward_u<KB>(f, w, nullptr, n);
+    backward_all<KB>(f, w);
   } else {
     backward_u<KB>(f, w, out.closure, out.nclosure);
   }
@@ -644,24 +706,33 @@ void dense_block(const MrhsPlan& plan,
                  Index ld,
                  bool transpose) noexcept
 {
-  switch (block_width_for(kb)) {
+  const Index width = block_width_for(kb);
+  // 32 short columns that stay in the private cache: the row sweeps
+  const bool by_columns = transpose && plan.f.nodes != nullptr
+      && (width < 32 || std::int64_t {plan.f.n} * width > k_wide_block);
+  const TransposePlan* t =
+      by_columns ? builtin_transpose_plan(*plan.symbolic, kb) : nullptr;
+  if (transpose ? t == nullptr && width > 1 : !by_nodes(plan.f, width)) {
+    row_values(plan);
+  }
+  switch (width) {
     case 1:
-      dense_impl<1>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<1>(plan.f, lane, b, kb, ld, transpose, t);
       break;
     case 2:
-      dense_impl<2>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<2>(plan.f, lane, b, kb, ld, transpose, t);
       break;
     case 4:
-      dense_impl<4>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<4>(plan.f, lane, b, kb, ld, transpose, t);
       break;
     case 8:
-      dense_impl<8>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<8>(plan.f, lane, b, kb, ld, transpose, t);
       break;
     case 16:
-      dense_impl<16>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<16>(plan.f, lane, b, kb, ld, transpose, t);
       break;
     default:
-      dense_impl<32>(plan.f, lane, b, kb, ld, transpose);
+      dense_impl<32>(plan.f, lane, b, kb, ld, transpose, t);
       break;
   }
 }
@@ -674,6 +745,7 @@ void sparse_block(const MrhsPlan& plan,
                   bool transpose,
                   const SparseOutput& out)
 {
+  row_values(plan);
   switch (block_width_for(kb)) {
     case 1:
       sparse_impl<1>(plan, lane, rhs, c0, kb, transpose, out);
@@ -714,8 +786,12 @@ void backward_closure(const MrhsPlan& plan,
   // A: x_i needs x_j for every U entry (i, j); A^T: x_j needs x_i for
   // every L entry (i, j), i.e. the rows of L's column j
   if (transpose) {
-    reach_of(
-        plan.lc_ptr.data(), plan.lc_row.data(), mark, stamp, closure, stack);
+    reach_of(plan.lower->ptr.data(),
+             plan.lower->row.data(),
+             mark,
+             stamp,
+             closure,
+             stack);
   } else {
     reach_of(plan.f.u_ptr, plan.f.u_col, mark, stamp, closure, stack);
   }
@@ -996,7 +1072,7 @@ Expected<> MultiSolver::refresh()
   if (m_plan_ && detail::plan_current(*m_plan_)) {
     return {};
   }
-  auto p = detail::make_plan(*m_lu_);
+  auto p = detail::make_plan(*m_lu_, m_plan_.get());
   if (!p) {
     m_plan_.reset();
     return std::unexpected(p.error());

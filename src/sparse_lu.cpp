@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -31,12 +32,14 @@
 
 #include <gtlu/condition.hpp>
 #include <gtlu/executor.hpp>
+#include <gtlu/matching/matching.hpp>
 #include <gtlu/sparse_lu.hpp>
 #include <gtlu/sparse_lu_backend.hpp>
 
 #include "sparse_internal.hpp"
 #include "sparse_lu_block.hpp"
 #include "sparse_lu_builtin.hpp"
+#include "sparse_lu_nodes.hpp"
 #include "sparse_lu_rows.hpp"
 
 namespace gtlu
@@ -292,7 +295,17 @@ struct BuiltinNumeric
 {
   // members by alignment (containers / pointers, doubles, 64-bit, int32s,
   // flags): no padding
-  IndexVector<double> l, u, d, w;
+  /// (l / u / d mutable: `row_factors` fills them on demand)
+  mutable IndexVector<double> l, u, d;
+  IndexVector<double> w;
+  /// The static factor on the node schedule of the symbolic object
+  /// (sparse_lu_nodes.hpp).  `nodes_hold`: the factors held are these;
+  /// l / u / d follow on demand (`row_factors`, under `rows_mutex`).
+  /// After a factor its tests declined, `node_wait` factors go straight
+  /// to the row kernel, twice as many (`node_backoff`) every time.
+  detail::NodeFactors nodes {};
+  mutable std::mutex rows_mutex {};
+  mutable std::atomic<bool> rows_current {true};
   /// 2x2 block pivots of the last factor (sized n only when pairs are
   /// declared): blk[k] = 1 when (k, k+1) is a block pivot, its
   /// off-diagonals B01 / B10 (d[k], d[k+1] hold B00 / B11; the U slot of
@@ -338,6 +351,8 @@ struct BuiltinNumeric
   std::int32_t perturb_limit {0};
   std::int32_t perturbations {0};  ///< of the last factor
   std::int32_t nblocks {0};
+  std::int32_t node_wait {0};
+  std::int32_t node_backoff {0};
   Index row_growth_row {-1};
   Index block_fail {-1};  ///< the block path, see `block` above
   PivotMode mode {PivotMode::relative};
@@ -356,6 +371,7 @@ struct BuiltinNumeric
   bool retried {false};
   bool tf_valid {false};
   bool scaled {false};
+  bool nodes_hold {false};  ///< see `nodes` above
   /// Hypersparse right-hand sides (`Numeric::solve_sparse`, n >= 64):
   /// dense value workspace (all zero between solves), DFS stamp marks,
   /// stack, per-frame edge cursor, finish-order list, and the inverse of
@@ -431,6 +447,23 @@ void solve2(
 /// sqrt(eps) = 2^-26 exactly: the static-pivot perturbation (Li & Demmel)
 constexpr double k_sqrt_eps = 0x1p-26;
 
+/// Every a_jj is in the pattern (rows ascending in each column): a
+/// complete matching.  The static order alone does not prove one: it also
+/// accepts a diagonal entry that only the fill makes, as in the pattern
+/// {(0,0), (0,1), (0,2), (1,0), (2,0)} of structural rank 2.
+[[nodiscard]] bool zero_free_diagonal(const Pattern& p) noexcept
+{
+  for (Index j = 0; j < p.n; ++j) {
+    if (!std::binary_search(p.row_idx.data() + p.col_ptr[j],
+                            p.row_idx.data() + p.col_ptr[j + 1],
+                            j))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 Status builtin_analyze(const Pattern& p,
                        // the static pivot order needs no pivot option at
                        // analyze; only the declared block pairs shape it
@@ -461,10 +494,12 @@ Status builtin_analyze(const Pattern& p,
         {
           return st2;
         }
+        s->full_rank = opts.ordering != Ordering::natural;
         *index = -1;
       } else {
         return st;
       }
+      s->order_ready.store(true, std::memory_order_relaxed);
       *out = s.release();
       return Status::ok;
     }
@@ -473,15 +508,14 @@ Status builtin_analyze(const Pattern& p,
     if (thr || s->fallback || opts.scaling != Scaling::none) {
       s->pattern = p;
     }
-    if (thr || s->fallback) {
-      const auto st = detail::column_order(p, opts.ordering, s->order, *index);
-      if (st != Status::ok) {
-        return st;  // structurally singular: the static order is too
-      }
-      if (thr) {
+    s->ordering = opts.ordering;
+    if (thr) {
+      const auto st = detail::threshold_order(*s, *index);
+      if (st == Status::ok) {
+        s->full_rank = opts.ordering != Ordering::natural;
         *out = s.release();
-        return Status::ok;
       }
+      return st;
     }
     const std::span<const Index> starts {opts.block_pivot_starts};
     if (const auto st = detail::builtin_rows(
@@ -492,6 +526,12 @@ Status builtin_analyze(const Pattern& p,
         return st;
       }
       // a structurally zero diagonal: threshold factors only
+      if (const auto st2 = detail::threshold_order(*s, *index);
+          st2 != Status::ok)
+      {
+        return st2;
+      }
+      s->full_rank = opts.ordering != Ordering::natural;
       s->static_ok = false;
       s->a_ptr.clear();
       s->a_col.clear();
@@ -504,6 +544,7 @@ Status builtin_analyze(const Pattern& p,
       *out = s.release();
       return Status::ok;
     }
+    s->full_rank = s->full_rank || zero_free_diagonal(p);
     if (!starts.empty()) {
       s->block_start.assign(p.n, 0);
       s->u01.assign(p.n, 0);
@@ -514,6 +555,13 @@ Status builtin_analyze(const Pattern& p,
                                       && s->u_col[s->u_ptr[k]] == k + 1);
         s->l10[k] = static_cast<char>(s->l_ptr[k + 1] < s->l_ptr[k + 2]
                                       && s->l_col[s->l_ptr[k + 2] - 1] == k);
+      }
+    } else {
+      s->has_nodes = detail::build_node_plan(*s, s->n, s->nodes);
+      if (s->has_nodes) {
+        detail::order_node_rows(*s);
+      } else {
+        s->nodes = detail::NodePlan {};
       }
     }
     *out = s.release();
@@ -537,10 +585,16 @@ std::size_t builtin_symbolic_bytes(const void* sp) noexcept
       + (sizeof(Index)
          * (s.a_ptr.capacity() + s.a_col.capacity() + s.a_pos.capacity()
             + s.l_ptr.capacity() + s.l_col.capacity() + s.u_ptr.capacity()
-            + s.u_col.capacity() + s.order.q.capacity()
-            + s.order.prefer.capacity() + s.pattern.col_ptr.capacity()
-            + s.pattern.row_idx.capacity()))
+            + s.u_col.capacity()
+            + (s.order_ready.load(std::memory_order_acquire)
+                   ? s.order.q.capacity() + s.order.prefer.capacity()
+                   : 0)
+            + s.pattern.col_ptr.capacity() + s.pattern.row_idx.capacity()))
       + s.block_start.capacity() + s.u01.capacity() + s.l10.capacity()
+      + detail::node_plan_bytes(s.nodes)
+      + (s.transposed_ready.load(std::memory_order_acquire)
+             ? detail::transpose_plan_bytes(s.transposed)
+             : 0)
       + (s.block ? detail::block_symbolic_bytes(*s.block) : 0);
 }
 
@@ -597,6 +651,11 @@ Status builtin_create(  // the sizes come from the symbolic object
           .max_threads = opts.max_threads,
           .min_work = opts.parallel_min_work,
       }));
+    }
+    if (s.has_nodes && num->par == nullptr
+        && opts.pivot_mode == PivotMode::relative)
+    {
+      detail::create_node_factors(s.nodes, num->nodes);
     }
     if (!s.block_start.empty()) {
       num->blk.assign(s.n, 0);
@@ -1028,6 +1087,18 @@ Status scalar_factor(const detail::BuiltinRows& s,
   return d.empty() ? 1.0 : 0.0;
 }
 
+/// `pivot_ratio_of` on the node schedule (its pivots are not 0)
+[[nodiscard]] double node_pivot_ratio(const BuiltinSymbolic& s,
+                                      const BuiltinNumeric& f) noexcept
+{
+  double lo = 1.0;
+  double hi = 1.0;
+  if (s.n > 0) {
+    detail::node_pivot_range(s.nodes, f.nodes, lo, hi);
+  }
+  return lo / hi;
+}
+
 /// rs / cs in pivot order from r / c (the threshold pivots P, Q, or the
 /// identity of the static order)
 void permute_scales(const BuiltinSymbolic& s, BuiltinNumeric& f) noexcept
@@ -1052,6 +1123,67 @@ Status run_scalar(const detail::BuiltinRows& rows,
                   : scalar_factor<false>(rows, n, f, values, index, structure);
 }
 
+/// The static factor on the node schedule: false when there is none for
+/// this object, or its tests declined the matrix (the row kernel then
+/// decides); else the status in `st`, as `scalar_factor`.
+[[nodiscard]] bool run_nodes(const BuiltinSymbolic& s,
+                             BuiltinNumeric& f,
+                             const double* values,
+                             Index* index,
+                             Status& st) noexcept
+{
+  constexpr std::int32_t max_backoff = 64;
+  if (f.nodes.u.empty()) {
+    return false;
+  }
+  if (f.node_wait > 0) {
+    --f.node_wait;
+    return false;
+  }
+  detail::NodeGrowth g;
+  if (!detail::node_factor(s.nodes,
+                           f.nodes,
+                           values,
+                           f.scaled ? f.rs.data() : nullptr,
+                           f.scaled ? f.cs.data() : nullptr,
+                           f.tol,
+                           g))
+  {
+    f.node_backoff = std::clamp(2 * f.node_backoff, 1, max_backoff);
+    f.node_wait = f.node_backoff;
+    return false;
+  }
+  f.node_backoff = 0;
+  f.nodes_hold = true;
+  f.rows_current.store(false, std::memory_order_relaxed);
+  f.perturbations = 0;
+  f.growth = g.a_max > 0.0 ? g.u_max / g.a_max : -1.0;
+  f.row_growth = g.row_max;
+  f.row_growth_row = g.row_arg;
+  st = Status::ok;
+  if (f.growth_limit > 0.0 && g.u_max > f.growth_limit * g.a_max) {
+    *index = g.u_arg;
+    st = Status::growth;
+  }
+  return true;
+}
+
+/// l / u / d of the factors held: copied from the node schedule by the
+/// first reader after a factor.  Any number of threads may call it (the
+/// solvers built on `builtin_factor_view` share a const Numeric).
+void row_factors(const BuiltinSymbolic& s, const BuiltinNumeric& f) noexcept
+{
+  if (f.rows_current.load(std::memory_order_acquire)) {
+    return;
+  }
+  const std::scoped_lock lock {f.rows_mutex};
+  if (!f.rows_current.load(std::memory_order_relaxed)) {
+    detail::copy_node_rows(
+        s.nodes, f.nodes, s, f.l.data(), f.u.data(), f.d.data());
+    f.rows_current.store(true, std::memory_order_release);
+  }
+}
+
 /// A pivot position of the threshold order -> the column of A
 [[nodiscard]] Index threshold_column(const BuiltinSymbolic& s, Index k) noexcept
 {
@@ -1067,9 +1199,14 @@ Status threshold_factor_of(const BuiltinSymbolic& s,
 {
   f.threshold = true;
   f.tf_valid = false;
+  f.nodes_hold = false;
+  f.rows_current.store(true, std::memory_order_relaxed);
   ++f.rows_gen;  // new pivots, new `rows`: the parallel schedule is stale
   f.perturbations = 0;
   f.nblocks = 0;
+  if (const auto st = detail::threshold_order(s, *index); st != Status::ok) {
+    return st;
+  }
   if (f.scaled) {
     detail::equilibrate(s.pattern, values, f.r.data(), f.c.data());
   }
@@ -1203,6 +1340,8 @@ Status builtin_factor(const void* sp,
   f.lt_valid = false;  // new factors: their transposed graphs on demand
   f.pivot_ratio = -1.0;
   f.fell_back = false;
+  f.nodes_hold = false;
+  f.rows_current.store(true, std::memory_order_relaxed);
   f.block_fell_back = false;
   f.block_fail = -1;
   f.block_cond = -1.0;
@@ -1245,10 +1384,13 @@ Status builtin_factor(const void* sp,
         detail::equilibrate(s.pattern, values, f.r.data(), f.c.data());
         permute_scales(s, f);
       }
-      st = run_scalar(s, s.n, f, values, index, 0);
+      if (!run_nodes(s, f, values, index, st)) {
+        st = run_scalar(s, s.n, f, values, index, 0);
+      }
     }
     if (st == Status::ok) {
-      f.pivot_ratio = pivot_ratio_of(f.d);
+      f.pivot_ratio =
+          f.nodes_hold ? node_pivot_ratio(s, f) : pivot_ratio_of(f.d);
       f.lt_valid = false;  // transposed graphs: on demand (solve_sparse)
       return st;
     }
@@ -1330,6 +1472,22 @@ void solve_rows(const detail::BuiltinRows& s,
   }
 }
 
+/// `solve_rows` on the factors held, by the node schedule if they are on it
+void solve_held(const BuiltinSymbolic& s,
+                const BuiltinNumeric& f,
+                double* b) noexcept
+{
+  if (f.nodes_hold) {
+    detail::node_solve(s.nodes, f.nodes, b);
+  } else {
+    solve_rows(
+        f.threshold ? f.rows : static_cast<const detail::BuiltinRows&>(s),
+        s.n,
+        f,
+        b);
+  }
+}
+
 Status builtin_solve(const void* sp, void* np, double* b) noexcept
 {
   const auto& s = *static_cast<const BuiltinSymbolic*>(sp);
@@ -1343,7 +1501,7 @@ Status builtin_solve(const void* sp, void* np, double* b) noexcept
     return Status::ok;
   }
   if (!f.threshold && !f.scaled) {
-    solve_rows(s, s.n, f, b);
+    solve_held(s, f, b);
     return Status::ok;
   }
   // P R A C Q = L U: y = P R b, L U z = y, x = C Q z
@@ -1360,10 +1518,7 @@ Status builtin_solve(const void* sp, void* np, double* b) noexcept
       y[k] = b[prow != nullptr ? prow[k] : k];
     }
   }
-  solve_rows(f.threshold ? f.rows : static_cast<const detail::BuiltinRows&>(s),
-             n,
-             f,
-             y);
+  solve_held(s, f, y);
   if (f.scaled) {
     for (Index k = 0; k < n; ++k) {
       b[q != nullptr ? q[k] : k] = f.cs[k] * y[k];
@@ -1411,6 +1566,26 @@ void solve_rows_transpose(const detail::BuiltinRows& s,
   }
 }
 
+/// `solve_rows_transpose` on the factors held (as `solve_held`)
+void solve_held_transpose(const BuiltinSymbolic& s,
+                          const BuiltinNumeric& f,
+                          double* b) noexcept
+{
+  if (f.nodes_hold) {
+    if (const auto* t = detail::transpose_plan(s, 1); t != nullptr) {
+      detail::node_solve_transpose(*t, f.nodes, b);
+    } else {
+      detail::node_solve_transpose(s.nodes, f.nodes, b);
+    }
+  } else {
+    solve_rows_transpose(
+        f.threshold ? f.rows : static_cast<const detail::BuiltinRows&>(s),
+        s.n,
+        f,
+        b);
+  }
+}
+
 Status builtin_solve_transpose(const void* sp, void* np, double* b) noexcept
 {
   const auto& s = *static_cast<const BuiltinSymbolic*>(sp);
@@ -1424,7 +1599,7 @@ Status builtin_solve_transpose(const void* sp, void* np, double* b) noexcept
     return Status::ok;
   }
   if (!f.threshold && !f.scaled) {
-    solve_rows_transpose(s, s.n, f, b);
+    solve_held_transpose(s, f, b);
     return Status::ok;
   }
   // A^T = C^-1 Q (L U)^T P R^-1: z = Q^T C b, (L U)^T y = z, x = R P^T y
@@ -1441,11 +1616,7 @@ Status builtin_solve_transpose(const void* sp, void* np, double* b) noexcept
       z[k] = b[q != nullptr ? q[k] : k];
     }
   }
-  solve_rows_transpose(
-      f.threshold ? f.rows : static_cast<const detail::BuiltinRows&>(s),
-      n,
-      f,
-      z);
+  solve_held_transpose(s, f, z);
   if (f.scaled) {
     for (Index k = 0; k < n; ++k) {
       b[prow != nullptr ? prow[k] : k] = f.rs[k] * z[k];
@@ -1547,6 +1718,7 @@ Status builtin_solve_sparse(const BuiltinSymbolic& s,
     }
   } else {
     used_hyper = true;
+    row_factors(s, f);
     const Index* prow = f.threshold ? f.tf.prow.data() : nullptr;
     const Index* q = f.threshold ? s.order.q.data() : nullptr;
     const Index* in_inv = f.threshold
@@ -1753,6 +1925,7 @@ std::size_t builtin_numeric_bytes(const void* np) noexcept
             + f.c.capacity() + f.rs.capacity() + f.cs.capacity()
             + f.tmp.capacity() + f.tf.lx.capacity() + f.tf.ux.capacity()
             + f.tf.x.capacity() + f.ice.capacity() + f.hs_x.capacity()))
+      + detail::node_factor_bytes(f.nodes)
       + (sizeof(Index)
          * (f.tf.prow.capacity() + f.tf.pinv.capacity() + f.tf.lp.capacity()
             + f.tf.li.capacity() + f.tf.up.capacity() + f.tf.ui.capacity()
@@ -1938,9 +2111,72 @@ Status builtin_rows(const Pattern& p,
   }
 }
 
+Status threshold_order(const BuiltinSymbolic& s, Index& index) noexcept
+{
+  if (s.order_ready.load(std::memory_order_acquire)) {
+    return Status::ok;
+  }
+  const std::scoped_lock lock {s.order_mutex};
+  if (s.order_ready.load(std::memory_order_relaxed)) {
+    return Status::ok;
+  }
+  const auto st = column_order(s.pattern, s.ordering, s.order, index);
+  if (st == Status::ok) {
+    s.order_ready.store(true, std::memory_order_release);
+  }
+  return st;
+}
+
+const TransposePlan* transpose_plan(const BuiltinSymbolic& s,
+                                    Index columns) noexcept
+{
+  if (s.transposed_ready.load(std::memory_order_acquire)) {
+    return &s.transposed;
+  }
+  // below 0 only after a failure, or while another thread builds
+  if (!s.has_nodes || s.transposed_wait.load(std::memory_order_relaxed) < 0
+      || s.transposed_wait.fetch_sub(columns, std::memory_order_relaxed)
+          > columns)
+  {
+    return nullptr;
+  }
+  const std::scoped_lock lock {s.transposed_mutex};
+  if (s.transposed_ready.load(std::memory_order_relaxed)) {
+    return &s.transposed;
+  }
+  try {
+    TransposePlan t;
+    if (build_transpose_plan(s.nodes, t)) {
+      s.transposed = std::move(t);
+      s.transposed_ready.store(true, std::memory_order_release);
+      return &s.transposed;
+    }
+  } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch)
+    // the row sweeps need no memory
+  }
+  s.transposed_wait.store(-1, std::memory_order_relaxed);
+  return nullptr;
+}
+
+const TransposePlan* builtin_transpose_plan(const Symbolic& sym,
+                                            Index columns) noexcept
+{
+  const auto* s = builtin_symbolic(sym);
+  return s != nullptr ? transpose_plan(*s, columns) : nullptr;
+}
+
+void builtin_row_values(const Symbolic& sym, const void* numeric) noexcept
+{
+  if (sym.ops() == &k_builtin_ops && numeric != nullptr) {
+    row_factors(*static_cast<const BuiltinSymbolic*>(sym.handle()),
+                *static_cast<const BuiltinNumeric*>(numeric));
+  }
+}
+
 bool builtin_factor_view(const Symbolic& sym,
                          const void* numeric,
-                         FactorView& out) noexcept
+                         FactorView& out,
+                         bool values) noexcept
 {
   if (sym.ops() != &k_builtin_ops || numeric == nullptr
       || sym.handle() == nullptr)
@@ -1954,6 +2190,9 @@ bool builtin_factor_view(const Symbolic& sym,
   const detail::BuiltinRows& rows =
       f.threshold ? f.rows : static_cast<const detail::BuiltinRows&>(s);
   const bool permuted = f.threshold || f.scaled;
+  if (values) {
+    row_factors(s, f);
+  }
   out = FactorView {
       .n = s.n,
       .l_ptr = rows.l_ptr.data(),
@@ -1968,6 +2207,8 @@ bool builtin_factor_view(const Symbolic& sym,
       .rs = permuted ? f.rs.data() : nullptr,
       .cs = permuted ? f.cs.data() : nullptr,
       .block_pivots = f.nblocks > 0,
+      .nodes = f.nodes_hold ? &s.nodes : nullptr,
+      .node_values = f.nodes_hold ? &f.nodes : nullptr,
   };
   return true;
 }
@@ -2533,82 +2774,25 @@ std::size_t Symbolic::memory_bytes() const noexcept
 
 StructuralRank structural_rank(const Pattern& p)
 {
-  // MC21 (Duff 1981): an augmenting path from every column, depth
-  // first, each column first trying a cheap unmatched row (the
-  // lookahead: its pointer only moves forward over the whole run), each
-  // column visited once per search
-  const auto n = static_cast<std::size_t>(std::max<Index>(p.n, 0));
-  const Index* cp = p.col_ptr.data();
-  const Index* ri = p.row_idx.data();
-  std::vector<Index> row_of_col(n, -1);
-  std::vector<Index> col_of_row(n, -1);
-  std::vector<Index> cheap(p.col_ptr.begin(),
-                           p.col_ptr.begin() + static_cast<std::ptrdiff_t>(n));
-  std::vector<Index> seen(n, -1);
-  std::vector<Index> js(n, 0);  // DFS stack: column
-  std::vector<Index> is(n, 0);  // the row taken at that level
-  std::vector<Index> ps(n, 0);  // resume point in the column
-  Index rank = 0;
+  ++detail::matching_count();
+  const auto matched = matching::maximum_matching(matching::Pattern<Index> {
+      .rows = p.n,
+      .cols = p.n,
+      .col_ptr = p.col_ptr.std(),
+      .row_idx = p.row_idx.std(),
+  });
+  StructuralRank out {.rank = matched.cardinality};
+  // malformed (excluded by the contract): nothing is matched
+  const auto alone = [&](const std::vector<Index>& partner, Index k)
+  {
+    return !matched.ok()
+        || partner[static_cast<std::size_t>(k)] == matching::unmatched;
+  };
   for (Index k = 0; k < p.n; ++k) {
-    std::size_t head = 0;
-    js[0] = k;
-    bool found = false;
-    bool alive = true;
-    while (alive) {
-      const auto j = static_cast<std::size_t>(js[head]);
-      if (seen[j] != k) {
-        seen[j] = k;
-        Index t = cheap[j];
-        for (; t < cp[j + 1]; ++t) {
-          if (col_of_row[static_cast<std::size_t>(ri[t])] < 0) {
-            found = true;
-            is[head] = ri[t];
-            ++t;
-            break;
-          }
-        }
-        cheap[j] = t;
-        if (found) {
-          break;
-        }
-        ps[head] = cp[j];
-      }
-      bool pushed = false;
-      for (Index t = ps[head]; t < cp[j + 1]; ++t) {
-        const Index jj = col_of_row[static_cast<std::size_t>(ri[t])];
-        if (jj < 0 || seen[static_cast<std::size_t>(jj)] == k) {
-          continue;
-        }
-        ps[head] = t + 1;
-        is[head] = ri[t];
-        js[++head] = jj;
-        pushed = true;
-        break;
-      }
-      if (!pushed) {
-        if (head == 0) {
-          alive = false;
-        } else {
-          --head;
-        }
-      }
-    }
-    if (!found) {
-      continue;
-    }
-    for (std::size_t h = head + 1; h-- > 0;) {
-      const auto row = static_cast<std::size_t>(is[h]);
-      col_of_row[row] = js[h];
-      row_of_col[static_cast<std::size_t>(js[h])] = is[h];
-    }
-    ++rank;
-  }
-  StructuralRank out {.rank = rank};
-  for (Index k = 0; k < p.n; ++k) {
-    if (col_of_row[static_cast<std::size_t>(k)] < 0) {
+    if (alone(matched.col_of_row, k)) {
       out.unmatched_rows.push_back(k);
     }
-    if (row_of_col[static_cast<std::size_t>(k)] < 0) {
+    if (alone(matched.row_of_col, k)) {
       out.unmatched_cols.push_back(k);
     }
   }
@@ -2659,7 +2843,16 @@ Expected<SymbolicPtr> analyze(Backend backend,
   void* handle = nullptr;  // NOLINT(misc-const-correctness)
   Index index = -1;
   const auto st = ops->analyze(pattern, opts, &handle, &index);
-  const auto sr = structural_rank(pattern);
+  if (st == Status::ok && ops == &k_builtin_ops
+      && static_cast<const BuiltinSymbolic*>(handle)->full_rank)
+  {
+    return std::make_shared<const Symbolic>(
+        backend, std::move(pattern), ops, handle, opts);
+  }
+  // the rank is not known yet, or the message needs the unmatched lists
+  const auto sr = zero_free_diagonal(pattern)
+      ? StructuralRank {.rank = pattern.n}
+      : structural_rank(pattern);
   const auto rank_note = std::format(
       "structural rank {} of {}; unmatched columns [{}], unmatched rows [{}]",
       sr.rank,
@@ -2935,6 +3128,7 @@ void note_ice(const Symbolic& sym, BuiltinNumeric& f, bool ok, NumericStats& st)
   }
   const detail::BuiltinRows& rows =
       f.threshold ? f.rows : static_cast<const detail::BuiltinRows&>(s);
+  row_factors(s, f);
   const auto ice_u = incremental_condition(
       TriangularRows {
           .n = s.n,
@@ -3050,9 +3244,20 @@ namespace
 /// The first non-finite entry of `x`, -1 when all are finite.
 [[nodiscard]] Index first_non_finite(std::span<const double> x) noexcept
 {
+  // the exponent of a NaN / Inf is all ones: one more carries into the
+  // sign bit.  No exit from the loop, so that it is done in vectors
+  constexpr std::uint64_t exponent = 0x7ff0000000000000U;
+  constexpr std::uint64_t one_more = 0x0010000000000000U;
+  std::uint64_t seen = 0;
+  for (const double v : x) {
+    seen |= (std::bit_cast<std::uint64_t>(v) & exponent) + one_more;
+  }
+  if ((seen >> 63U) == 0) {
+    return -1;
+  }
   const auto it =
       std::ranges::find_if(x, [](double v) { return !std::isfinite(v); });
-  return it == x.end() ? -1 : static_cast<Index>(it - x.begin());
+  return static_cast<Index>(it - x.begin());
 }
 
 /// The solve contract on a non-finite rhs (before) / x (after): an
@@ -3250,6 +3455,63 @@ double residual_berr(const Pattern& p,
     }
     if (!std::isfinite(q)) {
       return inf;  // NaN / Inf, or a residual over a zero denominator
+    }
+    berr = std::max(berr, q);
+  }
+  return berr;
+}
+
+/// `residual_berr` of A x = b by the rows of A (`BuiltinRows::a_ptr`, in
+/// the order of the matrix): the same sums in the same order, each row
+/// in registers and judged at once.  r = b - A x.
+double row_residual_berr(const detail::BuiltinRows& s,
+                         Index n,
+                         const double* v,
+                         const double* x,
+                         const double* b,
+                         double* r,
+                         bool add) noexcept
+{
+  constexpr double eps = std::numeric_limits<double>::epsilon();
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  // a ratio below berr (1 - 4 eps) needs no division
+  constexpr double below = 1.0 - (4.0 * eps);
+  const double tau_c = 1000.0 * static_cast<double>(n) * eps;
+  const Index* a_ptr = s.a_ptr.data();
+  const Index* a_col = s.a_col.data();
+  const Index* a_pos = s.a_pos.data();
+  double xnorm = 0.0;
+  if (add) {
+    for (Index j = 0; j < n; ++j) {
+      xnorm = std::max(xnorm, std::abs(x[j]));
+    }
+  }
+  double berr = 0.0;
+  for (Index i = 0; i < n; ++i) {
+    const double b_abs = std::abs(b[i]);
+    double acc = b[i];
+    double den = b_abs;
+    double am = 0.0;
+    for (Index q = a_ptr[i]; q < a_ptr[i + 1]; ++q) {
+      const double a = v[a_pos[q]];
+      const double t = a * x[a_col[q]];
+      acc -= t;
+      den += std::abs(t);
+      am = std::max(am, std::abs(a));
+    }
+    r[i] = acc;
+    const double ri = std::abs(acc);
+    if (ri < berr * den * below) {
+      continue;  // no NaN here; `add` only enlarges den
+    }
+    const double q =
+        row_berr(ri, den, b_abs, add ? am * xnorm : 0.0, tau_c, add);
+    if (q < 0.0) {
+      continue;  // 0 / 0: an empty row solved exactly
+    }
+    if (!std::isfinite(q)) {
+      berr = inf;  // the residuals of the other rows are still wanted
+      continue;
     }
     berr = std::max(berr, q);
   }
@@ -3833,8 +4095,17 @@ Expected<> Numeric::refined_solve(std::span<const double> values,
   }
   const double* v = values.data();
   const double* x = rhs.data();
+  // the rows of A, where `analyze` kept them (static order)
+  const auto* rows = transpose ? nullptr : detail::builtin_symbolic(sym);
+  if (rows != nullptr && rows->a_ptr.size() != p.n + 1) {
+    rows = nullptr;
+  }
   const auto berr_of = [&]
   {
+    if (rows != nullptr) {
+      return row_residual_berr(
+          *rows, p.n, v, x, m_ref_b_.data(), m_ref_r_.data(), add_berr);
+    }
     return residual_berr(p,
                          v,
                          x,

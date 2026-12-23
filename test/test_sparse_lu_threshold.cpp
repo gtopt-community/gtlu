@@ -262,15 +262,24 @@ TEST_CASE("sparse LU threshold: random sparse, rows permuted")
     }
     const auto b = times(m, xt);
     for (const auto o : {Ordering::natural, Ordering::btf}) {
-      for (const double thr : {1.0, 0.1, 0.001}) {
+      for (const auto& [thr, bound] :
+           {
+               std::pair {1.0, 100.0 * k_eps},
+               std::pair {0.1, 1e4 * k_eps},
+               std::pair {0.001, 1e-8},
+           })
+      {
         CAPTURE(ordering_name(o));
         CAPTURE(thr);
         const auto x = lu_solve(m, threshold(o, thr), b);
         REQUIRE_FALSE(x.empty());
         // u = 0.001 (KLU's default) lets multipliers reach 1000: berr up
         // to ~1e-10 on these matrices, the reason the builtin's default
-        // is 0.1
-        CHECK(berr_of(m, x, b) <= (thr >= 0.1 ? 100.0 * k_eps : 1e-8));
+        // is 0.1.  With u = 0.1 multipliers reach 10 and the growth
+        // depends on which maximum matching the order starts from: over
+        // 1000 seeds the median berr is 50-60 eps, 3 in 10 exceed 100 eps
+        // and the largest is 8e3 eps
+        CHECK(berr_of(m, x, b) <= bound);
       }
     }
   }

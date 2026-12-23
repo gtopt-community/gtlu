@@ -36,20 +36,28 @@ struct MrhsPlan
   const Numeric* lu {nullptr};
   std::int64_t generation {0};
   FactorView f {};
+  /// keeps the structure the static-order maps were made for
+  SymbolicPtr symbolic {};
   /// row of A -> pivot position (inverse of f.prow), column of A ->
   /// pivot position (inverse of f.q); empty: the identity
   IndexVector<Index> pinv {}, qinv {};
   /// the pattern of L by columns: column j holds the rows i > j with an
-  /// L entry (i, j), the reach graph of the forward sweep
-  IndexVector<Index> lc_ptr {}, lc_row {};
+  /// L entry (i, j), the reach graph of the forward sweep.  Shared by
+  /// the plans of one static-order `symbolic`: only pivoting changes it.
+  struct LowerColumns
+  {
+    IndexVector<Index> ptr {}, row {};
+  };
+  std::shared_ptr<const LowerColumns> lower {};
 
   [[nodiscard]] std::size_t bytes() const noexcept;
 };
 
 /// The plan of `lu`'s current factors (builtin, factored, no 2x2 block
-/// pivots), or the error.
+/// pivots), or the error.  `previous` (optional): a plan whose maps are
+/// taken over when they still hold.
 [[nodiscard]] Expected<std::shared_ptr<const MrhsPlan>> make_plan(
-    const Numeric& lu);
+    const Numeric& lu, const MrhsPlan* previous = nullptr);
 /// `plan` is still the plan of its Numeric's factors.
 [[nodiscard]] bool plan_current(const MrhsPlan& plan) noexcept;
 
