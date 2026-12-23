@@ -168,6 +168,34 @@ TEST_CASE("block path: the block families solve accurately")  // NOLINT
   }
 }
 
+TEST_CASE("block path: the ordering option is honoured")  // NOLINT
+{
+  // the Jacobian of a mesh: one irreducible block, so the order within
+  // the blocks is all there is to choose
+  const auto c = polar_jacobian(20, 20, 3);
+  const auto fill_of = [&](Ordering ordering)
+  {
+    auto o = block_opts(c);
+    o.ordering = ordering;
+    const auto m = measure(c, o);
+    check_accuracy(m, "block");
+    CHECK(m.stats.last_block_fallback == 0);
+    const auto sym = analyze(Backend::builtin, c.pattern, o);
+    REQUIRE(sym.has_value());
+    Numeric num(*sym);
+    REQUIRE(num.factor(c.values).has_value());
+    return static_cast<double>(num.fill_nnz());
+  };
+  const double given = fill_of(Ordering::btf);
+  const double md = fill_of(Ordering::btf_md);
+  const double amd = fill_of(Ordering::btf_amd);
+  CAPTURE(given);
+  CAPTURE(md);
+  CAPTURE(amd);
+  CHECK(md < 0.7 * given);
+  CHECK(amd < 0.7 * given);
+}
+
 TEST_CASE("block path: a singular diagonal block falls back")  // NOLINT
 {
   for (const Index b : {2, 3, 4, 6}) {

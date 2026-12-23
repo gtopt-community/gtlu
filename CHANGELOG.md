@@ -53,6 +53,10 @@ follows [Semantic Versioning](https://semver.org/).
   instead of 9e-5, and a basis in small units lost digits.  Values in
   front of a division are now judged by the result they give; the
   tolerance of the results stays absolute, and is documented as such.
+- The block path (`Options::block_size` / `block_partition`) and
+  `BlockSparse` ignored `Ordering::btf_amd`, the default, and kept the
+  given order inside each irreducible block: on a 30 x 30 grid of 2 x 2
+  blocks L + U had 2.7 times the entries of `btf_md`.
 - `BasisLu::ftran` / `btran` (SparseVec and dense overloads) returned
   without solving, and without any sign, when the vector's size was not
   m: the caller got its right-hand side back as the "solution".  A

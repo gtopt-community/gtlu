@@ -849,6 +849,8 @@ Status column_order_diagonal(const Pattern& p,
     btf_blocks(p, col_row, out, block_ptr);
     if (ordering == Ordering::btf_md) {
       order_blocks_md(p, col_row, block_ptr, out);
+    } else if (ordering == Ordering::btf_amd) {
+      order_blocks_amd(p, col_row, block_ptr, out);
     }
     return Status::ok;
   } catch (const std::bad_alloc&) {
