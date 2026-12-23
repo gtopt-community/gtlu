@@ -32,6 +32,9 @@ using namespace gtlu;
 namespace basis_lu_test
 {
 
+namespace
+{
+
 // The private last step of a factorisation, for the test that repeats it:
 // an explicit instantiation may name a private member.
 template<auto Member>
@@ -41,9 +44,6 @@ struct FinishAccess
 };
 void finish_again(BasisLu& lu);
 template struct FinishAccess<&BasisLu::finish_factor>;
-
-namespace
-{
 
 constexpr double k_eps = std::numeric_limits<double>::epsilon();
 

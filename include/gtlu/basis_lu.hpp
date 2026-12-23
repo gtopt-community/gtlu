@@ -575,8 +575,10 @@ private:
   void queue_mark(Index p) noexcept
   {
     if (m_level_ > 0) {
-      m_bits0_[p >> 6] |= std::uint64_t {1} << (p & 63);
-      m_bits1_[p >> 12] |= std::uint64_t {m_level_ > 1} << ((p >> 6) & 63);
+      const auto at = static_cast<std::uint32_t>(p);
+      m_bits0_[static_cast<Index>(at >> 6U)] |= std::uint64_t {1} << (at & 63U);
+      m_bits1_[static_cast<Index>(at >> 12U)] |= std::uint64_t {m_level_ > 1}
+          << ((at >> 6U) & 63U);
     }
   }
   /// visited pivots after which a stage goes on as a dense sweep
