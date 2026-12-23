@@ -32,6 +32,7 @@
 
 #include <gtlu/condition.hpp>
 #include <gtlu/executor.hpp>
+#include <gtlu/matching/matching.hpp>
 #include <gtlu/sparse_lu.hpp>
 #include <gtlu/sparse_lu_backend.hpp>
 
@@ -446,6 +447,23 @@ void solve2(
 /// sqrt(eps) = 2^-26 exactly: the static-pivot perturbation (Li & Demmel)
 constexpr double k_sqrt_eps = 0x1p-26;
 
+/// Every a_jj is in the pattern (rows ascending in each column): a
+/// complete matching.  The static order alone does not prove one: it also
+/// accepts a diagonal entry that only the fill makes, as in the pattern
+/// {(0,0), (0,1), (0,2), (1,0), (2,0)} of structural rank 2.
+[[nodiscard]] bool zero_free_diagonal(const Pattern& p) noexcept
+{
+  for (Index j = 0; j < p.n; ++j) {
+    if (!std::binary_search(p.row_idx.data() + p.col_ptr[j],
+                            p.row_idx.data() + p.col_ptr[j + 1],
+                            j))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 Status builtin_analyze(const Pattern& p,
                        // the static pivot order needs no pivot option at
                        // analyze; only the declared block pairs shape it
@@ -476,6 +494,7 @@ Status builtin_analyze(const Pattern& p,
         {
           return st2;
         }
+        s->full_rank = opts.ordering != Ordering::natural;
         *index = -1;
       } else {
         return st;
@@ -493,6 +512,7 @@ Status builtin_analyze(const Pattern& p,
     if (thr) {
       const auto st = detail::threshold_order(*s, *index);
       if (st == Status::ok) {
+        s->full_rank = opts.ordering != Ordering::natural;
         *out = s.release();
       }
       return st;
@@ -511,6 +531,7 @@ Status builtin_analyze(const Pattern& p,
       {
         return st2;
       }
+      s->full_rank = opts.ordering != Ordering::natural;
       s->static_ok = false;
       s->a_ptr.clear();
       s->a_col.clear();
@@ -523,6 +544,7 @@ Status builtin_analyze(const Pattern& p,
       *out = s.release();
       return Status::ok;
     }
+    s->full_rank = s->full_rank || zero_free_diagonal(p);
     if (!starts.empty()) {
       s->block_start.assign(p.n, 0);
       s->u01.assign(p.n, 0);
@@ -2707,82 +2729,25 @@ std::size_t Symbolic::memory_bytes() const noexcept
 
 StructuralRank structural_rank(const Pattern& p)
 {
-  // MC21 (Duff 1981): an augmenting path from every column, depth
-  // first, each column first trying a cheap unmatched row (the
-  // lookahead: its pointer only moves forward over the whole run), each
-  // column visited once per search
-  const auto n = static_cast<std::size_t>(std::max<Index>(p.n, 0));
-  const Index* cp = p.col_ptr.data();
-  const Index* ri = p.row_idx.data();
-  std::vector<Index> row_of_col(n, -1);
-  std::vector<Index> col_of_row(n, -1);
-  std::vector<Index> cheap(p.col_ptr.begin(),
-                           p.col_ptr.begin() + static_cast<std::ptrdiff_t>(n));
-  std::vector<Index> seen(n, -1);
-  std::vector<Index> js(n, 0);  // DFS stack: column
-  std::vector<Index> is(n, 0);  // the row taken at that level
-  std::vector<Index> ps(n, 0);  // resume point in the column
-  Index rank = 0;
+  ++detail::matching_count();
+  const auto matched = matching::maximum_matching(matching::Pattern<Index> {
+      .rows = p.n,
+      .cols = p.n,
+      .col_ptr = p.col_ptr.std(),
+      .row_idx = p.row_idx.std(),
+  });
+  StructuralRank out {.rank = matched.cardinality};
+  // malformed (excluded by the contract): nothing is matched
+  const auto alone = [&](const std::vector<Index>& partner, Index k)
+  {
+    return !matched.ok()
+        || partner[static_cast<std::size_t>(k)] == matching::unmatched;
+  };
   for (Index k = 0; k < p.n; ++k) {
-    std::size_t head = 0;
-    js[0] = k;
-    bool found = false;
-    bool alive = true;
-    while (alive) {
-      const auto j = static_cast<std::size_t>(js[head]);
-      if (seen[j] != k) {
-        seen[j] = k;
-        Index t = cheap[j];
-        for (; t < cp[j + 1]; ++t) {
-          if (col_of_row[static_cast<std::size_t>(ri[t])] < 0) {
-            found = true;
-            is[head] = ri[t];
-            ++t;
-            break;
-          }
-        }
-        cheap[j] = t;
-        if (found) {
-          break;
-        }
-        ps[head] = cp[j];
-      }
-      bool pushed = false;
-      for (Index t = ps[head]; t < cp[j + 1]; ++t) {
-        const Index jj = col_of_row[static_cast<std::size_t>(ri[t])];
-        if (jj < 0 || seen[static_cast<std::size_t>(jj)] == k) {
-          continue;
-        }
-        ps[head] = t + 1;
-        is[head] = ri[t];
-        js[++head] = jj;
-        pushed = true;
-        break;
-      }
-      if (!pushed) {
-        if (head == 0) {
-          alive = false;
-        } else {
-          --head;
-        }
-      }
-    }
-    if (!found) {
-      continue;
-    }
-    for (std::size_t h = head + 1; h-- > 0;) {
-      const auto row = static_cast<std::size_t>(is[h]);
-      col_of_row[row] = js[h];
-      row_of_col[static_cast<std::size_t>(js[h])] = is[h];
-    }
-    ++rank;
-  }
-  StructuralRank out {.rank = rank};
-  for (Index k = 0; k < p.n; ++k) {
-    if (col_of_row[static_cast<std::size_t>(k)] < 0) {
+    if (alone(matched.col_of_row, k)) {
       out.unmatched_rows.push_back(k);
     }
-    if (row_of_col[static_cast<std::size_t>(k)] < 0) {
+    if (alone(matched.row_of_col, k)) {
       out.unmatched_cols.push_back(k);
     }
   }
@@ -2791,19 +2756,6 @@ StructuralRank structural_rank(const Pattern& p)
 
 namespace
 {
-/// Every diagonal entry is in the pattern.
-[[nodiscard]] bool full_diagonal(const Pattern& p) noexcept
-{
-  for (Index j = 0; j < p.n; ++j) {
-    const auto* first = p.row_idx.data() + p.col_ptr[j];
-    const auto* last = p.row_idx.data() + p.col_ptr[j + 1];
-    if (std::find(first, last, j) == last) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /// "3, 7, 9" (at most `max` of them, then ", ...").
 [[nodiscard]] std::string index_list(const std::vector<Index>& v,
                                      std::size_t max = 8)
@@ -2846,9 +2798,16 @@ Expected<SymbolicPtr> analyze(Backend backend,
   void* handle = nullptr;  // NOLINT(misc-const-correctness)
   Index index = -1;
   const auto st = ops->analyze(pattern, opts, &handle, &index);
-  // a full diagonal is a matching: rank n without a search
-  const auto sr = full_diagonal(pattern) ? StructuralRank {.rank = pattern.n}
-                                         : structural_rank(pattern);
+  if (st == Status::ok && ops == &k_builtin_ops
+      && static_cast<const BuiltinSymbolic*>(handle)->full_rank)
+  {
+    return std::make_shared<const Symbolic>(
+        backend, std::move(pattern), ops, handle, opts);
+  }
+  // the rank is not known yet, or the message needs the unmatched lists
+  const auto sr = zero_free_diagonal(pattern)
+      ? StructuralRank {.rank = pattern.n}
+      : structural_rank(pattern);
   const auto rank_note = std::format(
       "structural rank {} of {}; unmatched columns [{}], unmatched rows [{}]",
       sr.rank,

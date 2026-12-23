@@ -8,6 +8,7 @@
  */
 
 #include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <iterator>
 #include <optional>
@@ -18,6 +19,7 @@
 
 #include <doctest/doctest.h>
 #include <gtlu/sparse_lu.hpp>
+#include <gtlu/sparse_lu_backend.hpp>
 
 #include "support/singular.hpp"
 
@@ -213,5 +215,96 @@ TEST_CASE("singular: a refactor that becomes singular is reported")
     CHECK_FALSE(num.solve(x).has_value());
     CHECK(num.factor(ok_values).has_value());
     CHECK(num.solve(x).has_value());
+  }
+}
+
+namespace
+{
+
+struct Analysed
+{
+  bool ok {false};
+  std::uint64_t matchings {0};
+  std::string message {};
+};
+
+/// `analyze` on the builtin backend and the maximum matchings it ran.
+[[nodiscard]] Analysed count_matchings(const Pattern& p, const Options& o)
+{
+  const auto before = gtlu::detail::matching_count();
+  const auto r = analyze(Backend::builtin, p, o);
+  return {
+      .ok = r.has_value(),
+      .matchings = gtlu::detail::matching_count() - before,
+      .message = r.has_value() ? std::string {} : r.error().message,
+  };
+}
+
+}  // namespace
+
+TEST_CASE("analyze: at most one matching when the ordering proves the rank")
+{
+  // full: tridiagonal; off: a cyclic shift, full rank, a_00 absent
+  const Pattern full {
+      .n = 3,
+      .col_ptr = {0, 2, 5, 7},
+      .row_idx = {0, 1, 0, 1, 2, 1, 2},
+  };
+  const Pattern off {.n = 3, .col_ptr = {0, 1, 2, 3}, .row_idx = {1, 2, 0}};
+  Options o;
+  for (const auto ord : {Ordering::btf, Ordering::btf_md, Ordering::btf_amd}) {
+    CAPTURE(std::string {ordering_name(ord)});
+    o = Options {};
+    o.ordering = ord;
+    // static order on a zero-free diagonal: none
+    CHECK(count_matchings(full, o).ok);
+    CHECK(count_matchings(full, o).matchings == 0);
+    // the fallback order waits for the first factor that needs it, unless
+    // the static order has no pivots at all; the threshold order: its own
+    o.threshold_fallback = true;
+    CHECK(count_matchings(full, o).matchings == 0);
+    CHECK(count_matchings(off, o).ok);
+    CHECK(count_matchings(off, o).matchings == 1);
+    o.pivoting = Pivoting::threshold;
+    CHECK(count_matchings(full, o).matchings == 1);
+    CHECK(count_matchings(off, o).ok);
+    CHECK(count_matchings(off, o).matchings == 1);
+  }
+  // the natural order proves nothing: the rank is computed
+  o = Options {};
+  o.pivoting = Pivoting::threshold;
+  o.ordering = Ordering::natural;
+  CHECK(count_matchings(off, o).ok);
+  CHECK(count_matchings(off, o).matchings == 1);
+  // a static order that fails: the rank is part of the message
+  o = Options {};
+  const auto failed = count_matchings(off, o);
+  CHECK_FALSE(failed.ok);
+  CHECK(failed.matchings == 1);
+  CHECK(failed.message.contains("structural rank 3 (full)"));
+}
+
+TEST_CASE("analyze: a diagonal made by fill does not prove the rank")
+{
+  // row 0 = {0, 1, 2}, rows 1 and 2 = {0}: rank 2, but the static order
+  // fills a_11 and a_22 and succeeds
+  const Pattern p {
+      .n = 3,
+      .col_ptr = {0, 3, 4, 5},
+      .row_idx = {0, 1, 2, 0, 0},
+  };
+  const auto sr = structural_rank(p);
+  REQUIRE(sr.rank == 2);
+  for (const auto piv : {Pivoting::static_order, Pivoting::threshold}) {
+    for (const auto ord : {Ordering::natural, Ordering::btf_amd}) {
+      Options o;
+      o.pivoting = piv;
+      o.ordering = ord;
+      const auto r = analyze(Backend::builtin, p, o);
+      REQUIRE_FALSE(r.has_value());
+      CHECK(r.error().status == Status::singular);
+      CHECK(r.error().col.value_of() == sr.unmatched_cols.front());
+      CHECK(r.error().message.contains("structural rank 2 of 3"));
+    }
   }
 }

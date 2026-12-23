@@ -1,0 +1,15 @@
+---
+# Standard library only, printf output, a counting operator new and fixed
+# random seeds, all on purpose.
+InheritParentConfig: true
+Checks: >
+  -bugprone-macro-parentheses,
+  -bugprone-random-generator-seed,
+  -bugprone-signed-bitwise,
+  -cppcoreguidelines-avoid-non-const-global-variables,
+  -cppcoreguidelines-no-malloc,
+  -cppcoreguidelines-owning-memory,
+  -cppcoreguidelines-pro-type-vararg,
+  -modernize-use-std-print,
+  -readability-math-missing-parentheses,
+  -readability-named-parameter

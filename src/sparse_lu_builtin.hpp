@@ -53,6 +53,9 @@ struct BuiltinSymbolic : BuiltinRows
   /// zero diagonal): every factor is then a threshold one
   bool fallback {false};
   bool static_ok {true};
+  /// `analyze` proved the structural rank full on its way (a complete
+  /// matching, or a zero-free diagonal of A); false: not known
+  bool full_rank {false};
   /// Options::block_pivot_starts (empty: none declared): 1 at each k of
   /// a declared pair (k, k+1); u01[k] = 1 when U(k, :) starts with k+1
   /// (the block's B01 slot), l10[k] = 1 when L(k+1, :) ends with k (B10)

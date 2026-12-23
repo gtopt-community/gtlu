@@ -111,12 +111,28 @@ follows [Semantic Versioning](https://semver.org/).
   diagonal, so solutions differ from those of 0.2 in the last bits.
   The symbolic object grows by the schedule.
 - The column order of `Options::threshold_fallback` is computed by the
-  first factor that falls back, not by `analyze`, and `analyze` searches
-  no matching when the pattern has a full diagonal.
+  first factor that falls back, not by `analyze`.
 - Refined solves compute the residual by rows, and the scans for NaN /
   Inf of a right-hand side and a solution are vectorised.
 - `MultiSolver` keeps its index maps over a refactor in the static order,
   and `LowRankUpdate` reads only the nonzero rows of U and V.
+- The maximum matching behind the block triangular form and
+  `structural_rank` is a new implementation (Hopcroft-Karp, written from
+  the publications; `<gtlu/matching/matching.hpp>`, `docs/matching.md`),
+  which replaces both depth-first ones.  Rank and block triangular form
+  (number and sizes of the blocks) do not depend on the matching and are
+  unchanged.  A pattern with a full diagonal is now always matched to its
+  diagonal.  Otherwise another maximum matching may be chosen, so the
+  preferred pivots, the order inside the blocks, the fill and, for a
+  structurally singular pattern, the unmatched rows and columns that are
+  named (`StructuralRank`, `Error::col`, the message of `analyze`) may
+  differ from those of earlier versions.  A malformed pattern given to
+  `structural_rank`, which `analyze` refuses, gives rank 0 with every row
+  and column unmatched; it was undefined.
+- `analyze` (builtin) computes the structural rank only when it does not
+  follow from the ordering: a block triangular order that succeeded, or
+  a static order on a zero-free diagonal, proves it full.  Results and
+  errors are unchanged.
 - `BasisLu` dense sweeps (FTRAN L / U, BTRAN U^T / L^T): a zero entry of
   the work vector is skipped without a store; the listed axpy writes
   the position unconditionally and advances the list count on a new

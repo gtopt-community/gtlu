@@ -1,0 +1,8 @@
+BasedOnStyle: Google
+Standard: c++20
+ColumnLimit: 80
+BreakBeforeBraces: Allman
+SpaceBeforeCpp11BracedList: true
+AlwaysBreakTemplateDeclarations: Yes
+SpaceAfterTemplateKeyword: false
+IncludeBlocks: Preserve
