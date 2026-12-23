@@ -532,6 +532,64 @@ private:
   void record_l(Index row, double l);
   void record_u(Index slot, double u);
   void finish_factor();
+  /// Reads B by column and by row, the logicals pivoted at once
+  /// (`split`).  An error (malformed `a`, or a value that is not finite)
+  /// leaves the object without a factor.
+  [[nodiscard]] Expected<> gather(const CscView& a,
+                                  std::span<const Index> basic,
+                                  bool square,
+                                  bool split);
+  [[nodiscard]] Error basis_fault(const CscView& a,
+                                  std::span<const Index> basic,
+                                  bool square);
+  [[nodiscard]] Expected<> factor_new(const CscView& a,
+                                      std::span<const Index> basic,
+                                      bool square);
+  [[nodiscard]] Expected<> refactor_in_order(const CscView& a,
+                                             std::span<const Index> basic,
+                                             bool square);
+  void column_singletons();
+  void active_lines();
+  void row_singletons();
+  /// A row or column of the kernel: where its entries are, its place in
+  /// the count buckets and its pivot floor.
+  struct KernelLine
+  {
+    Index start {0};
+    Index len {0};
+    Index cap {0};  ///< room from `start` on; 0 once pivoted
+    Index id {0};  ///< the row or slot of B
+    Index bucket {-1};  ///< count it is filed under, −1 none
+    Index prev {-1};
+    Index next {-1};
+    Index u_len {0};  ///< columns: entries in the kernel rows of U
+    /// `pivot_tolerance` times the largest entry of the row / column in
+    /// B, raised to c · eps times the largest product the elimination
+    /// subtracted in it
+    double floor {0.0};
+    double max {-1.0};  ///< columns: largest magnitude, −1 stale
+  };
+  [[nodiscard]] bool kernel_in_order(bool strict);
+  Index kernel_load();
+  void kernel_close() noexcept;
+  void kernel_eliminate(Index pr, Index pc, bool buckets);
+  [[nodiscard]] double kernel_fill(Index c, double uval, Index nl);
+  [[nodiscard]] Index kernel_find(const KernelLine& col,
+                                  Index row) const noexcept;
+  [[nodiscard]] double kernel_col_max(KernelLine& col) const noexcept;
+  void kernel_append(Index c, Index k, double v);
+  void kernel_room(bool is_col, Index k);
+  void kernel_compact(bool is_col);
+  /// Pivot test of an entry of magnitude `a` (> 0): above the floor of
+  /// its row or of its column, i.e. above the smaller one.
+  [[nodiscard]] static bool above_floor(double a,
+                                        double row_floor,
+                                        double col_floor) noexcept
+  {
+    return a > col_floor || a > row_floor;
+  }
+  void bucket_insert(bool is_col, Index k) noexcept;
+  void close_l(Index row);
   /// Back to the state of a new object (options and statistics stay):
   /// after an exception, some workspaces are of the old size and some of
   /// the new one.
@@ -663,6 +721,21 @@ private:
   IndexVector<double> m_r_floor_ {}, m_c_floor_ {};
   IndexVector<Index> m_bk_head_c_ {}, m_bk_head_r_ {};
   IndexVector<Index> m_bk_next_ {}, m_bk_prev_ {};  ///< cols [0,m), rows [m,2m)
+  /// the slots of no logical, then those the column singletons left
+  IndexVector<Index> m_slots_ {};
+  IndexVector<Index> m_rows_ {};  ///< the rows the column singletons left
+  // the kernel, in its own numbering
+  IndexVector<KernelLine> m_kcol_ {}, m_krow_ {};
+  IndexVector<double> m_kw_ {};  ///< the L column of a step, scattered
+  IndexVector<Index> m_kseen_ {};  ///< fill search: last stamp by row
+  IndexVector<Index> m_kcopy_idx_ {};
+  IndexVector<double> m_kcopy_val_ {};
+  Index m_n_slots_ {0};  ///< length of m_slots_
+  Index m_n_rows_ {0};  ///< length of m_rows_
+  Index m_queue_n_ {0};  ///< singletons found by the pass before
+  Index m_kn_ {0};  ///< dimension of the kernel
+  Index m_bk_top_ {0};  ///< no line has a larger count
+  Index m_kstamp_ {0};
   IndexVector<Index> m_mark_ {};
   IndexVector<double> m_wk_ {};
   IndexVector<Index> m_tmp_idx_ {};
