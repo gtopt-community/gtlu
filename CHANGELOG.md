@@ -102,6 +102,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `BasisLu` solves work by pivot position: the factors are relabelled
+  and laid out in pivot order, and a hypersparse stage takes its pivots
+  in order from a set of bits instead of a depth-first search.  Same API;
+  the dense and the hypersparse sweeps now give the same bits.
+  `hyper_density` is 0.3 (was 0.1) and `hyper_budget` 0.3 (was 0.5), now
+  a share of m.
 - `BasisLu` dense sweeps (FTRAN L / U, BTRAN U^T / L^T): a zero entry of
   the work vector is skipped without a store; the listed axpy writes
   the position unconditionally and advances the list count on a new

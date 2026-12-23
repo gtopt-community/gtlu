@@ -820,6 +820,104 @@ TEST_CASE(
   CHECK(check_solves(lu, b, 10, r2) <= 1e4 * k_eps);
 }
 
+TEST_CASE("BasisLu: pivots moved again and again, all solve modes")  // NOLINT
+{
+  // few slots replaced many times: values follow a chain of moves in the
+  // R stage, and row etas read positions that moved before.  All modes do
+  // the same operations in the same order, hence the same bits; the
+  // sizes straddle one and several words of the queue's second level.
+  for (const Index m : {60, 700, 4500, 9000}) {
+    CAPTURE(m);
+    // NOLINTNEXTLINE(bugprone-random-generator-seed) reproducible
+    std::mt19937 rng(static_cast<std::uint32_t>(m) + 5);
+    auto b = random_basis(m, 0.6, 4, static_cast<std::uint32_t>(m) + 3);
+    std::vector<BasisLu> lus;
+    lus.reserve(3);
+    for (const auto mode :
+         {SolveMode::hypersparse, SolveMode::dense, SolveMode::automatic})
+    {
+      BasisLuOptions opts;
+      opts.solve_mode = mode;
+      opts.update_limit = 200;
+      lus.emplace_back(opts);
+    }
+    for (auto& lu : lus) {
+      REQUIRE(lu.factor(b.view()).has_value());
+    }
+    std::uniform_int_distribution<Index> hot(0, 7);
+    std::uniform_int_distribution<Index> any(0, m - 1);
+    std::vector<SparseVec> v(lus.size(), SparseVec(m));
+    const auto solve_all = [&](const std::vector<double>& rhs, bool transpose)
+    {
+      for (std::size_t k = 0; k < lus.size(); ++k) {
+        load(v[k], rhs);
+        if (transpose) {
+          lus[k].btran(v[k]);
+        } else {
+          lus[k].ftran(v[k]);
+        }
+        CHECK(consistent(v[k]));
+      }
+      CHECK(dense_of(v[0]) == dense_of(v[1]));
+      CHECK(dense_of(v[0]) == dense_of(v[2]));
+      const auto x = dense_of(v[0]);
+      CHECK((transpose ? resid_t(b, x, rhs) : resid(b, x, rhs)) < 1e-11);
+    };
+    Index moves = 0;
+    std::vector<Index> hot_rows;
+    hot_rows.reserve(8);
+    for (Index t = 0; t < 8; ++t) {
+      hot_rows.push_back(b.cols[ux(t)].rows.front());
+    }
+    for (Index step = 0; step < 120; ++step) {
+      const Index p = hot(rng);
+      auto a = random_col(m, 3, hot_rows[ux(p)], 2.5, rng);
+      a.rows.push_back(hot_rows[ux((p + 1) % 8)]);
+      a.vals.push_back(0.3);
+      if (std::ranges::count(a.rows, a.rows.back()) > 1) {
+        continue;
+      }
+      std::vector<double> rhs(ux(m), 0.0);
+      for (std::size_t t = 0; t < a.rows.size(); ++t) {
+        rhs[ux(a.rows[t])] = a.vals[t];
+      }
+      std::vector<UpdateStatus> st;
+      st.reserve(lus.size());
+      for (std::size_t k = 0; k < lus.size(); ++k) {
+        load(v[k], rhs);
+        lus[k].ftran(v[k], /*save_spike=*/true);
+        if (std::abs(v[k].array[p]) < 1e-3) {
+          break;
+        }
+        st.push_back(lus[k].update(v[k], p));
+      }
+      if (st.empty()) {
+        continue;
+      }
+      REQUIRE(st.size() == lus.size());
+      CHECK(std::ranges::count(st, st.front()) == 3);
+      if (st.front() != UpdateStatus::ok) {
+        break;
+      }
+      ++moves;
+      b.cols[ux(p)] = std::move(a);
+      b.build();
+      // unit vectors on the hot rows / slots, and a mixed one
+      std::vector<double> e(ux(m), 0.0);
+      e[ux(hot_rows[ux(hot(rng))])] = 1.0;
+      solve_all(e, /*transpose=*/false);
+      e[ux(any(rng))] = -0.5;
+      solve_all(e, /*transpose=*/false);
+      std::ranges::fill(e, 0.0);
+      e[ux(hot(rng))] = 1.0;
+      solve_all(e, /*transpose=*/true);
+    }
+    CHECK(moves > 30);
+    CHECK(lus[0].stats().dense_stages == 0);
+    CHECK(lus[1].stats().hyper_stages == 0);
+  }
+}
+
 TEST_CASE("BasisLu: hypersparse bit-for-bit on a triangular chain")  // NOLINT
 {
   // lower bidiagonal: every entry of L / U has one predecessor, the

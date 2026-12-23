@@ -15,16 +15,24 @@
  *
  * with R = R_k ··· R_1, R_t = I − e_r eta_t^T the row eta of update t.
  *
+ * The solves work by pivot position: the factors are relabelled so (see
+ * finish_factor), and the work vector is indexed by it, so a sweep walks
+ * memory in one direction.  An update gives the moved pivot a new
+ * position at the end; the old one stays empty until the next factor.
+ *
  * Each triangular stage (L, U, U^T, L^T) runs either as the dense sweep
- * over the pivots in order, O(pivots + flops), or hypersparse: the
- * nonzero set of the result is the set of nodes reachable from the
- * nonzeros of the right-hand side in the graph of the factor, and a
- * depth-first search returns it in topological order (Gilbert and
- * Peierls, SIAM J. Sci. Stat. Comput. 9, 1988), O(flops).  The choice is
- * made per stage as in Hall and McKinnon (Comput. Optim. Appl. 32, 2005):
- * hypersparse when the right-hand side is sparse and the results of the
- * stage have been sparse (a running average); a search whose reach
- * passes twice the density threshold stops and the dense sweep runs.
+ * over the pivots in order, O(pivots + flops), or hypersparse, visiting
+ * only the nonzeros.  Which pivots those are is found on the way, with
+ * no symbolic search beforehand (Gilbert and Peierls 1988 make one): the
+ * pivots still to visit are a priority queue held as a set of bits by
+ * position, with a second level of one bit per word.  A stage takes the
+ * next position in order and queues the ones its column or row writes,
+ * which all lie ahead: O(flops) and a scan of m / 4096 words.  Past
+ * m / 256 visits only the first level is kept up, past `hyper_budget`
+ * none.  The choice is made per stage as in Hall and McKinnon (Comput.
+ * Optim. Appl. 32, 2005): hypersparse when the right-hand side is sparse
+ * and the results of the stage have been sparse (a running average).
+ * All ways do the same operations in the same order: same bits.
  *
  * The Forrest–Tomlin update (Math. Programming 2, 1972): with slot s
  * pivoted on row r, the spike L^-1 a_q (after the R etas) replaces
@@ -40,6 +48,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -48,6 +57,7 @@
 #include <functional>
 #include <limits>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 #include <gtlu/basis_lu.hpp>
@@ -69,70 +79,6 @@ constexpr std::size_t stage_lt = 3;
 // and the result entries
 constexpr std::int64_t solve_work_fixed = 115;
 constexpr std::int64_t solve_work_result = 6;
-
-/// Depth-first reach of the nonzeros of `v` in a graph given by `adj`
-/// (node -> span of successors).  The reached nodes are written to
-/// topo[start, n) in topological order (every node before its
-/// successors) and `start` is returned, or −1 when the work of the
-/// search (nodes plus successors examined) passes `limit` (nothing
-/// modified but the marks): the dense sweep is then cheaper.
-template<class Adj>
-[[nodiscard]] Index basis_lu_reach(const SparseVec& v,
-                                   const Adj& adj,
-                                   std::int64_t limit,
-                                   IndexVector<std::uint32_t>& visit,
-                                   std::uint32_t stamp,
-                                   IndexVector<Index>& stack,
-                                   IndexVector<Index>& stack_pos,
-                                   IndexVector<Index>& topo,
-                                   Index n,
-                                   double tol)
-{
-  Index out = n;
-  std::int64_t work = 0;
-  for (Index t = 0; t < v.count; ++t) {
-    const Index seed = v.index[t];
-    // a listed zero (an earlier stage cancelled it) starts no search: a
-    // node only reachable from zeros stays zero
-    if (visit[seed] == stamp || std::abs(v.array[seed]) <= tol) {
-      continue;
-    }
-    visit[seed] = stamp;
-    Index sp = 1;
-    stack[0] = seed;
-    stack_pos[0] = 0;
-    while (sp > 0) {
-      const Index node = stack[sp - 1];
-      const std::span<const Index> next = adj(node);
-      const auto len = static_cast<Index>(next.size());
-      Index p = stack_pos[sp - 1];
-      const Index p0 = p;
-      while (p < len && visit[next[static_cast<std::size_t>(p)]] == stamp) {
-        ++p;
-      }
-      work += p - p0 + 1;
-      if (work > limit) {
-        return -1;
-      }
-      if (p < len) {
-        const Index child = next[static_cast<std::size_t>(p)];
-        stack_pos[sp - 1] = p + 1;
-        visit[child] = stamp;
-        if (adj(child).empty()) {
-          topo[--out] = child;  // a leaf finishes at once
-          continue;
-        }
-        stack[sp] = child;
-        stack_pos[sp] = 0;
-        ++sp;
-      } else {
-        --sp;
-        topo[--out] = node;
-      }
-    }
-  }
-  return out;
-}
 
 /// x_i − a_i · t with the cancellation test: a result with |x_i| <=
 /// k · |x_i before| is what is left of two nearly equal terms, the
@@ -160,11 +106,76 @@ template<class Adj>
   return kept;
 }
 
+/// The queue of pivots a sparse triangular stage has still to visit: one
+/// bit per pivot position (`b0`), one per word of `b0` (`b1`).
+using Word = std::uint64_t;
+constexpr int word_bits = 64;
+
+/// The word of position i >= 0, its bit there, and the first position of
+/// a word (the same from the words of b0 to those of b1).
+[[nodiscard]] constexpr Index word_of(Index i) noexcept
+{
+  return static_cast<Index>(static_cast<std::uint32_t>(i) >> 6U);
+}
+[[nodiscard]] constexpr unsigned bit_no(Index i) noexcept
+{
+  return static_cast<std::uint32_t>(i) & 63U;
+}
+[[nodiscard]] constexpr Index word_start(Index w) noexcept
+{
+  return w * word_bits;
+}
+/// The words needed for n bits.
+[[nodiscard]] constexpr Index words_for(Index n) noexcept
+{
+  return word_of(n + word_bits - 1);
+}
+
+/// The bit of position i in its word (a table: a shift by a variable
+/// count is three operations on x86-64 without BMI2).
+constexpr std::array<Word, 64> bit_of = []
+{
+  std::array<Word, 64> t {};
+  for (std::size_t i = 0; i < t.size(); ++i) {
+    t[i] = Word {1} << i;
+  }
+  return t;
+}();
+[[nodiscard]] inline Word basis_lu_bit(Index i) noexcept
+{
+  return bit_of[bit_no(i)];
+}
+
+/// How much of the queue a stage keeps: past some density the queue
+/// costs more than the zeros it skips.
+constexpr int queue_none = 0;  ///< a plain sweep over the positions
+constexpr int queue_words = 1;  ///< b0 only, its words scanned in order
+constexpr int queue_both = 2;  ///< b0 and b1
+/// Two levels pay while fewer than 1 / 256 of the positions are visited:
+/// beyond that a scan of the m / 64 words of b0 is cheaper than keeping
+/// b1 up at every multiply-add.
+constexpr Index two_level_share = 256;
+
+template<int Queue>
+inline void basis_lu_mark(Word* b0, Word* b1, Index i) noexcept
+{
+  if constexpr (Queue >= queue_words) {
+    b0[word_of(i)] |= basis_lu_bit(i);
+  }
+  if constexpr (Queue >= queue_both) {
+    b1[word_of(word_of(i))] |= basis_lu_bit(word_of(i));
+  }
+}
+
 /// x_i -= a_i · t over one factor column / row, with the cancellation
-/// test (raw pointers: the stores cannot alias the loop bounds).  The
-/// drops are not counted here: that cost 7-10 % of the solve
-/// instructions.
-inline void basis_lu_axpy(double* va,
+/// test (raw pointers: the stores cannot alias the loop bounds), and
+/// every position written queued (no test whether it was zero: that
+/// branch is data dependent and mispredicts).  The drops are not counted
+/// here: that cost 7-10 % of the solve instructions.
+template<int Queue>
+inline void basis_lu_axpy(double* x,
+                          Word* b0,
+                          Word* b1,
                           const Index* idx,
                           const double* val,
                           Index n,
@@ -173,55 +184,11 @@ inline void basis_lu_axpy(double* va,
 {
   for (Index q = 0; q < n; ++q) {
     const Index i = idx[q];
-    const double old = va[i];
+    const double old = x[i];
     const double now = old - (val[q] * t);
-    va[i] = basis_lu_cancel(old, now, k);
+    x[i] = basis_lu_cancel(old, now, k);
+    basis_lu_mark<Queue>(b0, b1, i);
   }
-}
-
-/// The same, listing the positions that were zero (the index list of a
-/// dense sweep grows with the fill); false when the list is full.
-inline bool basis_lu_axpy_list(double* va,
-                               Index* vi,
-                               Index& cnt,
-                               Index cap,
-                               const Index* idx,
-                               const double* val,
-                               Index n,
-                               double t,
-                               double k) noexcept
-{
-  if (cnt + n <= cap) {
-    // room for every entry: the position is always written and the count
-    // only advances on a new nonzero, so there is no branch on the fill
-    // (whether a position was zero is data-dependent and mispredicts)
-    Index c = cnt;
-    for (Index q = 0; q < n; ++q) {
-      const Index i = idx[q];
-      const double old = va[i];
-      const double now = old - (val[q] * t);
-      va[i] = basis_lu_cancel(old, now, k);
-      vi[c] = i;
-      c += static_cast<Index>(old == 0.0);
-    }
-    cnt = c;
-    return true;
-  }
-  bool fits = true;
-  for (Index q = 0; q < n; ++q) {
-    const Index i = idx[q];
-    const double old = va[i];
-    const double now = old - (val[q] * t);
-    va[i] = basis_lu_cancel(old, now, k);
-    if (old == 0.0) {
-      if (cnt < cap) {
-        vi[cnt++] = i;
-      } else {
-        fits = false;
-      }
-    }
-  }
-  return fits;
 }
 
 /// Grows `v` to at least `n` elements, keeping its content: to the
@@ -244,31 +211,6 @@ void basis_lu_note_density(double& avg, Index count, Index m) noexcept
 {
   const double d = m > 0 ? static_cast<double>(count) / m : 0.0;
   avg = (0.9 * avg) + (0.1 * d);
-}
-
-/// How many entries ahead the dense sweeps prefetch: their reads of the
-/// work vector (and of the factor's per-pivot arrays) are a gather by
-/// row index, a cache miss each on a large basis, while the pivot list
-/// that gives the rows is read in order, so the addresses are known in
-/// advance.  A hint only: no result changes.
-constexpr Index sweep_prefetch = 16;
-
-/// True for +0.0 only: a sweep may skip storing 0.0 over it.  -0.0
-/// (an exact cancellation) is still overwritten with +0.0, as before
-/// the skip, so the work vectors stay bit for bit what they were.
-[[nodiscard]] inline bool basis_lu_pos_zero(double x) noexcept
-{
-  return std::bit_cast<std::uint64_t>(x) == 0;
-}
-
-/// Prefetch hint for a read of `p` (no-op where unsupported).
-inline void basis_lu_prefetch(const void* p) noexcept
-{
-#if defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(p, 0, 1);
-#else
-  (void)p;
-#endif
 }
 
 }  // namespace
@@ -296,41 +238,6 @@ void BasisLu::push_new(SparseVec& v, Index i, double old) noexcept
   }
 }
 
-void BasisLu::finish_list(SparseVec& v, Index cnt, bool fits) noexcept
-{
-  if (v.count < 0) {
-    return;  // no list kept
-  }
-  if (cnt != v.count) {
-    m_pushed_ = true;  // positions listed by a sweep (maybe twice)
-  }
-  v.count = cnt;
-  if (!fits) {
-    v.rebuild_index();  // the list overflowed: one scan
-  }
-}
-
-void BasisLu::zero_tiny(SparseVec& v) const noexcept
-{
-  for (Index t = 0; t < v.count; ++t) {
-    const Index i = v.index[t];
-    if (tiny(v.array[i])) {
-      v.array[i] = 0.0;
-    }
-  }
-}
-
-void BasisLu::zero_tiny_over_pivot(SparseVec& v, bool by_slot) const noexcept
-{
-  for (Index t = 0; t < v.count; ++t) {
-    const Index i = v.index[t];
-    const double z = v.array[i];
-    if (tiny(z) && tiny_over(z, m_diag_[by_slot ? m_prow_[i] : i])) {
-      v.array[i] = 0.0;
-    }
-  }
-}
-
 void BasisLu::begin_hint(SolveHint hint) noexcept
 {
   m_hint_ = hint.expected_density;
@@ -351,17 +258,195 @@ void BasisLu::end_hint() noexcept
   m_hint_ = -1.0;
 }
 
-std::int64_t BasisLu::search_budget(Index dense_len) const noexcept
+void BasisLu::start_stage(double avg) noexcept
 {
-  if (m_opts_.solve_mode == SolveMode::hypersparse) {
-    return std::numeric_limits<std::int64_t>::max();
+  // the queue the stage starts with: never more than the vector has now
+  int want = queue_both;
+  if (!use_hyper(m_in_count_, avg)) {
+    want = queue_none;
+  } else if (m_in_count_ > m_m_ / two_level_share) {
+    want = queue_words;
   }
-  // the search stops once it costs about what the dense sweep over the
-  // pivots with work would (Hall and McKinnon 2005 switch on predicted
-  // density; this bounds the loss of a wrong prediction)
-  return static_cast<std::int64_t>(
-      m_opts_.hyper_budget
-      * static_cast<double>(std::max<Index>(dense_len, 1)));
+  drop_queue(std::min(want, m_level_));
+}
+
+void BasisLu::drop_queue(int queue) noexcept
+{
+  if (m_level_ >= queue_both && queue < queue_both) {
+    std::ranges::fill(m_bits1_, Word {0});
+  }
+  if (m_level_ >= queue_words && queue < queue_words) {
+    std::ranges::fill(m_bits0_, Word {0});
+  }
+  m_level_ = queue;
+}
+
+Index BasisLu::sweep_from() const noexcept
+{
+  return m_opts_.solve_mode == SolveMode::hypersparse
+      ? std::numeric_limits<Index>::max()
+      : static_cast<Index>(std::clamp(m_opts_.hyper_budget, 0.0, 1.0)
+                           * static_cast<double>(m_m_));
+}
+
+template<class F>
+Index BasisLu::ascend(std::size_t stage, Index lo, Index hi, const F& f)
+{
+  // the positions queued on the way lie above the one visited; the queue
+  // is kept, since the next stage reads it too
+  start_stage(m_avg_[stage]);
+  note_stage(stage);
+  Index visited = 0;
+  if (lo >= hi) {
+    return visited;
+  }
+  Word* b0 = m_bits0_.data();
+  Word* b1 = m_bits1_.data();
+  const Index w_end = word_of(hi - 1);
+  Index w = word_of(lo);
+  Word from = ~Word {0} << bit_no(lo);
+  const auto drain = [&]<int Queue>(std::integral_constant<int, Queue>)
+  {
+    Word bits = b0[w] & from;
+    while (bits != 0) {
+      const int b = std::countr_zero(bits);
+      f.template operator()<Queue>(word_start(w) + b);
+      ++visited;
+      bits = b0[w] & ~(basis_lu_bit(b) | (basis_lu_bit(b) - 1));
+    }
+    from = ~Word {0};
+    ++w;
+  };
+  if (m_level_ == queue_both) {
+    const Index room = m_m_ / two_level_share;
+    while (w <= w_end) {
+      if (visited > room) {
+        drop_queue(queue_words);
+        break;
+      }
+      Index j = word_of(w);
+      Word m1 = b1[j] & (~Word {0} << bit_no(w));
+      while (m1 == 0 && j < word_of(w_end)) {
+        m1 = b1[++j];
+      }
+      if (m1 == 0) {
+        return visited;
+      }
+      const Index next = word_start(j) + std::countr_zero(m1);
+      if (next > w_end) {
+        return visited;
+      }
+      if (next != w) {
+        from = ~Word {0};
+      }
+      w = next;
+      drain(std::integral_constant<int, queue_both> {});
+    }
+  }
+  if (m_level_ == queue_words) {
+    const Index room = sweep_from();
+    while (w <= w_end) {
+      if (visited > room) {
+        ++m_stats_.hyper_bailouts;
+        drop_queue(queue_none);
+        break;
+      }
+      drain(std::integral_constant<int, queue_words> {});
+    }
+  }
+  if (m_level_ == queue_none) {
+    const double* x = m_x_.data();
+    const Index p0 = std::max(lo, word_start(w));
+    m_stats_.sweep_work += std::max(hi - p0, 0);
+    for (Index p = p0; p < hi; ++p) {
+      if (x[p] != 0.0) {
+        f.template operator()<queue_none>(p);
+        ++visited;
+      }
+    }
+  }
+  return visited;
+}
+
+template<class F>
+Index BasisLu::descend(std::size_t stage, Index hi, const F& f)
+{
+  // the positions queued on the way lie below the one visited; the queue
+  // is empty at the end
+  start_stage(m_avg_[stage]);
+  note_stage(stage);
+  Index visited = 0;
+  if (hi <= 0) {
+    return visited;
+  }
+  Word* b0 = m_bits0_.data();
+  Word* b1 = m_bits1_.data();
+  Index w = word_of(hi - 1);
+  const auto drain = [&]<int Queue>(std::integral_constant<int, Queue>)
+  {
+    Word bits = b0[w];
+    while (bits != 0) {
+      const int b = word_bits - 1 - std::countl_zero(bits);
+      f.template operator()<Queue>(word_start(w) + b);
+      ++visited;
+      bits = b0[w] & (basis_lu_bit(b) - 1);
+    }
+    b0[w] = 0;
+  };
+  if (m_level_ == queue_both) {
+    const Index room = m_m_ / two_level_share;
+    for (Index j = m_bits1_.size() - 1; j >= 0 && visited <= room; --j) {
+      while (b1[j] != 0) {
+        const int k = word_bits - 1 - std::countl_zero(b1[j]);
+        w = word_start(j) + k;
+        drain(std::integral_constant<int, queue_both> {});
+        b1[j] &= ~basis_lu_bit(k);
+        --w;
+        if (visited > room) {
+          break;
+        }
+      }
+    }
+    if (visited <= room) {
+      return visited;
+    }
+    drop_queue(queue_words);
+  }
+  if (m_level_ == queue_words) {
+    const Index room = sweep_from();
+    for (; w >= 0; --w) {
+      if (visited > room) {
+        ++m_stats_.hyper_bailouts;
+        drop_queue(queue_none);
+        break;
+      }
+      if (b0[w] != 0) {
+        drain(std::integral_constant<int, queue_words> {});
+      }
+    }
+  }
+  if (m_level_ == queue_none) {
+    const double* x = m_x_.data();
+    const Index p1 = std::min(hi, word_start(w + 1));
+    m_stats_.sweep_work += std::max(p1, 0);
+    for (Index p = p1 - 1; p >= 0; --p) {
+      if (x[p] != 0.0) {
+        f.template operator()<queue_none>(p);
+        ++visited;
+      }
+    }
+  }
+  return visited;
+}
+
+void BasisLu::note_stage(std::size_t stage) noexcept
+{
+  if (m_level_ == queue_none) {
+    ++m_stats_.dense_stages;
+    ++m_stats_.dense_by_stage[stage];
+  } else {
+    ++m_stats_.hyper_stages;
+  }
 }
 
 bool BasisLu::use_hyper(Index in_count, double& avg) const noexcept
@@ -391,7 +476,7 @@ void BasisLu::finish_vec(SparseVec& v) noexcept
     return;
   }
   if (!m_pushed_) {
-    // the list came from one search or one scan: no duplicates
+    // the list came from one sweep: no duplicates
     v.drop_small(tol);
     return;
   }
@@ -432,348 +517,248 @@ std::int64_t BasisLu::solve_work_total() const noexcept
 
 // ------------------------------------------------------------------ FTRAN
 
-void BasisLu::ftran_l(SparseVec& v)
+void BasisLu::load(SparseVec& v, const IndexVector<Index>& position) noexcept
 {
-  const Index nl = m_l_prow_.size();
-  if (nl == 0) {
-    return;
-  }
-  const Index m = m_m_;
-  if (use_hyper(v.count, m_avg_[stage_l])) {
-    const std::int64_t limit = search_budget(nl);
-    const auto adj = [this](Index r) -> std::span<const Index>
-    {
-      const Index k = m_l_of_row_[r];
-      if (k < 0) {
-        return {};
-      }
-      const Index b = m_l_start_[k];
-      return {m_l_idx_.data() + b,
-              static_cast<std::size_t>(m_l_start_[k + 1] - b)};
-    };
-    // the search skips the zeros: no tiny value may stay behind
-    zero_tiny_over_pivot(v, /*by_slot=*/false);
-    const Index start = basis_lu_reach(v,
-                                       adj,
-                                       limit,
-                                       m_visit_,
-                                       next_stamp(),
-                                       m_stack_,
-                                       m_stack_pos_,
-                                       m_topo_,
-                                       m,
-                                       0.0);
-    if (start >= 0) {
-      ++m_stats_.hyper_stages;
-      m_stats_.hyper_reach += m - start;
-      for (Index t = start; t < m; ++t) {
-        const Index r = m_topo_[t];
-        const Index k = m_l_of_row_[r];
-        const double xr = v.array[r];
-        if (tiny_over(xr, m_diag_[r])) {
-          v.array[r] = 0.0;  // roundoff: no fill from it
-          continue;
-        }
-        if (k < 0) {
-          continue;
-        }
-        const Index b = m_l_start_[k];
-        const Index n = m_l_start_[k + 1] - b;
-        m_stats_.flops_by_stage[stage_l] += n;
-        basis_lu_axpy(v.array.data(),
-                      m_l_idx_.data() + b,
-                      m_l_val_.data() + b,
-                      n,
-                      xr,
-                      m_cancel_);
-      }
-      v.count = m - start;
-      for (Index t = start; t < m; ++t) {
-        v.index[t - start] = m_topo_[t];
-      }
-      basis_lu_note_density(m_avg_[stage_l], v.count, m);
-      return;
-    }
-    ++m_stats_.hyper_bailouts;
-  }
-  ++m_stats_.dense_stages;
-  ++m_stats_.dense_by_stage[stage_l];
-  m_stats_.sweep_work += nl;
+  double* x = m_x_.data();
   double* va = v.array.data();
-  Index cnt = v.count;
-  bool fits = cnt >= 0;
-  const Index* l_prow = m_l_prow_.data();
-  for (Index k = 0; k < nl; ++k) {
-    if (k + sweep_prefetch < nl) {
-      basis_lu_prefetch(va + l_prow[k + sweep_prefetch]);
-    }
-    const Index r = l_prow[k];
-    const double xr = va[r];
-    if (basis_lu_pos_zero(xr)) {
-      continue;  // most pivots: no store, the cache line stays clean
-    }
-    if (tiny_over(xr, m_diag_[r])) {
-      va[r] = 0.0;
-      continue;
-    }
-    const Index b = m_l_start_[k];
-    const Index n = m_l_start_[k + 1] - b;
-    m_stats_.flops_by_stage[stage_l] += n;
-    if (fits) {
-      // the list grows with the fill: no O(m) scan
-      fits = basis_lu_axpy_list(va,
-                                v.index.data(),
-                                cnt,
-                                v.size,
-                                m_l_idx_.data() + b,
-                                m_l_val_.data() + b,
-                                n,
-                                xr,
-                                m_cancel_);
-    } else {
-      basis_lu_axpy(
-          va, m_l_idx_.data() + b, m_l_val_.data() + b, n, xr, m_cancel_);
+  const Index* vi = v.index.data();
+  const Index* pos = position.data();
+  Word* b0 = m_bits0_.data();
+  Word* b1 = m_bits1_.data();
+  for (Index t = 0; t < v.count; ++t) {
+    const Index i = vi[t];
+    const double a = va[i];
+    va[i] = 0.0;
+    if (a != 0.0) {
+      const Index p = pos[i];
+      x[p] = a;
+      basis_lu_mark<queue_both>(b0, b1, p);
     }
   }
-  finish_list(v, cnt, fits);
-  basis_lu_note_density(m_avg_[stage_l], v.count, m);
+  m_in_count_ = v.count;
+  m_level_ = queue_both;
 }
 
-void BasisLu::ftran_r(SparseVec& v) noexcept
+bool BasisLu::l_tiny(double z, Index p) const noexcept
 {
-  const Index ne = m_eta_pivot_.size();
+  // a value still to be divided by its pivot (which an update may have
+  // moved since the factor)
+  return tiny(z)
+      && tiny_over(z, m_ucol_[m_spos_[m_pcol_[m_lrow_[p].row]]].diag);
+}
+
+void BasisLu::ftran_l() noexcept
+{
+  if (m_l_first_ >= m_l_last_) {
+    return;
+  }
+  double* x = m_x_.data();
+  Word* b0 = m_bits0_.data();
+  Word* b1 = m_bits1_.data();
+  const LNode* node = m_lcol_.data();
+  const Index* idx = m_l_idx_.data();
+  const double* val = m_l_val_.data();
+  const double k = m_cancel_;
+  std::int64_t flops = 0;
+  const Index visited =
+      ascend(stage_l,
+             m_l_first_,
+             m_l_last_,
+             [&]<int Queue>(Index p)
+             {
+               const double z = x[p];
+               if (l_tiny(z, p)) {
+                 x[p] = 0.0;  // roundoff: no fill from it
+                 return;
+               }
+               const LNode& e = node[p];
+               flops += e.len;
+               basis_lu_axpy<Queue>(
+                   x, b0, b1, idx + e.start, val + e.start, e.len, z, k);
+             });
+  m_stats_.hyper_reach += visited;
+  m_stats_.flops_by_stage[stage_l] += flops;
+  basis_lu_note_density(m_avg_[stage_l], std::max(visited, m_in_count_), m_m_);
+}
+
+void BasisLu::ftran_r() noexcept
+{
+  const Index ne = m_n_updates_;
   if (ne == 0) {
     return;
   }
-  if (v.count >= 0) {
-    // every dot product is zero unless a nonzero sits on a position some
-    // row eta reads (an eta only changes v through its dot product)
+  double* x = m_x_.data();
+  Word* b0 = m_bits0_.data();
+  Word* b1 = m_bits1_.data();
+  if (m_level_ != queue_none) {
+    // nothing happens unless a nonzero sits on a moved pivot or on a
+    // position some row eta reads; and while none is read by an eta,
+    // each only follows the moves of its pivot
+    const Word* r0 = m_eta_bits0_.data();
+    const Word* r1 = m_eta_bits1_.data();
+    const Word* d0 = m_moved_bits0_.data();
+    const Index* to = m_moved_to_.data();
+    const bool two = m_level_ == queue_both;
+    bool read = false;
     bool hit = false;
-    for (Index t = 0; t < v.count && !hit; ++t) {
-      hit = m_eta_col_[v.index[t]] != 0;
+    const Index n1 = m_bits1_.size();
+    for (Index j = 0; j < n1 && !read; ++j) {
+      Word both = two ? b1[j] & r1[j] : r1[j];
+      while (both != 0) {
+        const Index w = word_start(j) + std::countr_zero(both);
+        if ((b0[w] & r0[w]) != 0) {
+          read = true;
+          break;
+        }
+        both &= both - 1;
+      }
     }
-    if (!hit) {
-      ++m_stats_.eta_skips;
+    for (Index j = 0; j < n1 && !read; ++j) {
+      Word both = two ? b1[j] & m_moved_bits1_[j] : m_moved_bits1_[j];
+      while (both != 0 && !read) {
+        const Index w = word_start(j) + std::countr_zero(both);
+        both &= both - 1;
+        Word at = b0[w] & d0[w];
+        while (at != 0) {
+          const Index p = word_start(w) + std::countr_zero(at);
+          at &= at - 1;
+          const double z = x[p];
+          if (z == 0.0) {
+            continue;
+          }
+          hit = true;
+          // one move: the new position has a higher number, so this scan
+          // still comes to it if the pivot moved again
+          const Index q = to[p];
+          x[p] = 0.0;
+          x[q] = z;
+          queue_mark(q);
+          if (word_of(word_of(q)) == j) {
+            both |= m_moved_bits1_[j] & (Word {1} << bit_no(word_of(q)));
+          }
+          if (word_of(q) == w) {
+            at |= d0[w] & (Word {1} << bit_no(q));
+          }
+          if (((r0[word_of(q)] >> bit_no(q)) & 1U) != 0) {
+            read = true;  // an eta may read it there: all in order
+            break;
+          }
+        }
+      }
+    }
+    if (!read) {
+      m_stats_.eta_skips += hit ? 0 : 1;
       return;
     }
   }
+  const Index* start = m_eta_start_.data();
+  const Index* idx = m_eta_idx_.data();
+  const double* val = m_eta_val_.data();
+  const Index* from = m_eta_pivot_.data();
+  const Index base = m_order_.size() - ne;  // position of the first move
   m_stats_.sweep_work += m_eta_idx_.size() + ne;
   for (Index t = 0; t < ne; ++t) {
     double dot = 0.0;
-    for (Index q = m_eta_start_[t]; q < m_eta_start_[t + 1]; ++q) {
-      dot += m_eta_val_[q] * v.array[m_eta_idx_[q]];
+    for (Index q = start[t]; q < start[t + 1]; ++q) {
+      dot += val[q] * x[idx[q]];
     }
-    if (dot != 0.0) {
-      const Index r = m_eta_pivot_[t];
-      const double old = v.array[r];
-      v.array[r] =
-          basis_lu_cancel(old, old - dot, m_cancel_, m_stats_.roundoff_drops);
-      push_new(v, r, old);
+    // the value may have moved already (the scan above)
+    const double old = x[from[t]] != 0.0 ? x[from[t]] : x[base + t];
+    if (old == 0.0 && dot == 0.0) {
+      continue;
     }
+    x[from[t]] = 0.0;
+    const double now =
+        basis_lu_cancel(old, old - dot, m_cancel_, m_stats_.roundoff_drops);
+    x[base + t] = now;
+    queue_mark(base + t);
   }
 }
 
-void BasisLu::ftran_u(SparseVec& v)
+void BasisLu::save_the_spike()
 {
-  const Index m = m_m_;
-  const double fin = m_opts_.drop_tolerance;
-  SparseVec& w = m_work_;  // slot space, all zero
-  bool done = false;
-  if (use_hyper(v.count, m_avg_[stage_u])) {
-    const std::int64_t limit = search_budget(static_cast<Index>(m_ucd_.size()));
-    const auto adj = [this](Index r) -> std::span<const Index>
-    {
-      const Index s = m_pcol_[r];
-      return {m_uc_idx_.data() + m_uc_start_[s],
-              static_cast<std::size_t>(m_uc_len_[s])};
-    };
-    // the search skips the zeros: no tiny value may stay behind
-    zero_tiny_over_pivot(v, /*by_slot=*/false);
-    const Index start = basis_lu_reach(v,
-                                       adj,
-                                       limit,
-                                       m_visit_,
-                                       next_stamp(),
-                                       m_stack_,
-                                       m_stack_pos_,
-                                       m_topo_,
-                                       m,
-                                       0.0);
-    if (start >= 0) {
-      ++m_stats_.hyper_stages;
-      m_stats_.hyper_reach += m - start;
-      Index c = 0;
-      double* va = v.array.data();
-      double* wa = w.array.data();
-      Index* wi = w.index.data();
-      std::int64_t flops = 0;
-      for (Index t = start; t < m; ++t) {
-        const Index r = m_topo_[t];
-        const double zr = va[r];
-        va[r] = 0.0;
-        if (tiny_over(zr, m_diag_[r])) {
-          continue;
-        }
-        const Index s = m_pcol_[r];
-        const double xs = zr / m_diag_[r];
-        const double ax = std::abs(xs);
-        if (ax > fin) {  // the final drop, done here
-          wa[s] = xs;
-          wi[c++] = s;
-        }
-        const Index b = m_uc_start_[s];
-        const Index n = m_uc_len_[s];
-        flops += n;
-        basis_lu_axpy(
-            va, m_uc_idx_.data() + b, m_uc_val_.data() + b, n, xs, m_cancel_);
-      }
-      m_stats_.flops_by_stage[stage_u] += flops;
-      w.count = c;
-      m_stats_.hyper_nonzero += c;
-      m_stats_.hyper_reach_u += m - start;
-      done = true;
-    } else {
-      ++m_stats_.hyper_bailouts;
-    }
-  }
-  if (!done) {
-    ftran_u_dense(v, w);
-  }
-  basis_lu_note_density(m_avg_[stage_u], w.count, m);
-  m_pushed_ = false;  // the new list has no duplicates
-  m_clean_ = true;  // nor entries at the drop tolerance: no finish pass
-  // v (row space) is all zero now: hand the result over
-  std::swap(v.array, w.array);
-  std::swap(v.index, w.index);
-  v.count = w.count;
-  w.count = 0;
-}
-
-void BasisLu::ftran_u_dense(SparseVec& v, SparseVec& w)
-{
-  const double fin = m_opts_.drop_tolerance;
-  ++m_stats_.dense_stages;
-  ++m_stats_.dense_by_stage[stage_u];
-  m_stats_.sweep_work += v.count < 0
-      ? m_order_.size()
-      : static_cast<Index>(m_ucd_.size()) + v.count;
+  m_spike_.clear();
+  double* sa = m_spike_.array.data();
+  Index* si = m_spike_.index.data();
+  const double* x = m_x_.data();
   Index c = 0;
-  if (v.count < 0) {
-    // no index list: every pivot, last to first
-    for (Index p = m_order_.size() - 1; p >= 0; --p) {
-      const Index r = m_order_[p];
-      if (r < 0) {
-        continue;
-      }
-      const double zr = v.array[r];
-      if (tiny_over(zr, m_diag_[r])) {
-        v.array[r] = 0.0;
-        continue;
-      }
-      v.array[r] = 0.0;
-      const Index s = m_pcol_[r];
-      const double xs = zr / m_diag_[r];
-      const double ax = std::abs(xs);
-      if (ax > fin) {  // the final drop, done here
-        w.array[s] = xs;
-        w.index[c++] = s;
-      }
-      const Index b = m_uc_start_[s];
-      m_stats_.flops_by_stage[stage_u] += m_uc_len_[s];
-      basis_lu_axpy(v.array.data(),
-                    m_uc_idx_.data() + b,
-                    m_uc_val_.data() + b,
-                    m_uc_len_[s],
-                    xs,
-                    m_cancel_);
+  const auto keep = [&](Index p)
+  {
+    const double a = x[p];
+    if (a != 0.0) {
+      sa[p] = a;
+      si[c++] = p;
     }
-    w.count = c;
-    return;
+  };
+  const Word* b0 = m_bits0_.data();
+  const auto keep_word = [&](Index w)
+  {
+    for (Word bits = b0[w]; bits != 0; bits &= bits - 1) {
+      keep(word_start(w) + std::countr_zero(bits));
+    }
+  };
+  if (m_level_ == queue_both) {
+    for (Index j = 0; j < m_bits1_.size(); ++j) {
+      for (Word m1 = m_bits1_[j]; m1 != 0; m1 &= m1 - 1) {
+        keep_word(word_start(j) + std::countr_zero(m1));
+      }
+    }
+  } else if (m_level_ == queue_words) {
+    const Index n0 = words_for(m_order_.size());
+    for (Index w = 0; w < n0; ++w) {
+      keep_word(w);
+    }
+  } else {
+    for (Index p = 0; p < m_order_.size(); ++p) {
+      keep(p);
+    }
   }
-  // only the pivots whose U column is not empty, last to first; the
-  // others (logicals, most of the triangular part) change nothing below
-  // them, so their values are final at the end and one pass over the
-  // index list (kept through the fill) finishes them
+  m_spike_.count = c;
+  m_spike_valid_ = true;
+}
+
+void BasisLu::ftran_u(SparseVec& v) noexcept
+{
+  double* x = m_x_.data();
+  Word* b0 = m_bits0_.data();
+  Word* b1 = m_bits1_.data();
   double* va = v.array.data();
-  double* wa = w.array.data();
-  Index* wi = w.index.data();
-  const UcSweep* ucd = m_ucd_.data();
-  Index cnt = v.count;
-  bool fits = true;
+  Index* vi = v.index.data();
+  const UNode* node = m_ucol_.data();
+  const Index* idx = m_uc_idx_.data();
+  const double* val = m_uc_val_.data();
+  const double k = m_cancel_;
+  const double fin = m_opts_.drop_tolerance;
   std::int64_t flops = 0;
-  for (auto t = static_cast<Index>(m_ucd_.size()) - 1; t >= 0; --t) {
-    if (t >= sweep_prefetch) {
-      basis_lu_prefetch(va + std::max<Index>(ucd[t - sweep_prefetch].row, 0));
-    }
-    const UcSweep& e = ucd[t];
-    const Index r = e.row;
-    if (r < 0) {
-      continue;
-    }
-    const double zr = va[r];
-    if (basis_lu_pos_zero(zr)) {
-      continue;  // most pivots: no store, the cache line stays clean
-    }
-    va[r] = 0.0;
-    if (tiny_over(zr, e.diag)) {
-      continue;
-    }
-    const Index s = e.slot;
-    const double xs = zr / e.diag;
-    const double ax = std::abs(xs);
-    if (ax > fin) {  // the final drop, done here
-      wa[s] = xs;
-      wi[c++] = s;
-    }
-    const Index b = e.start;
-    const Index n = e.len;
-    flops += n;
-    if (fits) {
-      fits = basis_lu_axpy_list(va,
-                                v.index.data(),
-                                cnt,
-                                v.size,
-                                m_uc_idx_.data() + b,
-                                m_uc_val_.data() + b,
-                                n,
-                                xs,
-                                m_cancel_);
-    } else {
-      basis_lu_axpy(
-          va, m_uc_idx_.data() + b, m_uc_val_.data() + b, n, xs, m_cancel_);
-    }
-  }
+  Index c = 0;
+  const Index visited =
+      descend(stage_u,
+              m_order_.size(),
+              [&]<int Queue>(Index p)
+              {
+                const double z = x[p];
+                x[p] = 0.0;
+                const UNode& e = node[p];
+                if (tiny_over(z, e.diag)) {
+                  return;
+                }
+                const double xs = z / e.diag;
+                if (std::abs(xs) > fin) {  // the final drop, done here
+                  va[e.slot] = xs;
+                  vi[c++] = e.slot;
+                }
+                flops += e.len;
+                basis_lu_axpy<Queue>(
+                    x, b0, b1, idx + e.start, val + e.start, e.len, xs, k);
+              });
+  m_stats_.hyper_reach += visited;
+  m_stats_.hyper_reach_u += visited;
+  m_stats_.hyper_nonzero += c;
   m_stats_.flops_by_stage[stage_u] += flops;
-  finish_list(v, cnt, fits);
-  const Index* vi = v.index.data();
-  const Index* pcol = m_pcol_.data();
-  const double* diag = m_diag_.data();
-  const Index nv = v.count;
-  for (Index t = 0; t < nv; ++t) {
-    if (t + sweep_prefetch < nv) {
-      const Index ra = vi[t + sweep_prefetch];
-      basis_lu_prefetch(va + ra);
-      basis_lu_prefetch(pcol + ra);
-      basis_lu_prefetch(diag + ra);
-    }
-    const Index r = vi[t];
-    const double zr = va[r];
-    if (basis_lu_pos_zero(zr)) {
-      continue;  // done above or listed twice
-    }
-    va[r] = 0.0;
-    if (tiny_over(zr, diag[r])) {
-      continue;  // roundoff
-    }
-    const Index s = pcol[r];
-    const double xs = zr / diag[r];
-    const double ax = std::abs(xs);
-    if (ax > fin) {  // the final drop, done here
-      wa[s] = xs;
-      wi[c++] = s;
-    }
-  }
-  w.count = c;
+  v.count = c;
+  m_pushed_ = false;  // the list has no duplicates
+  m_clean_ = true;  // nor entries at the drop tolerance: no finish pass
+  basis_lu_note_density(m_avg_[stage_u], c, m_m_);
 }
 
 void BasisLu::ftran_pf(SparseVec& v) noexcept
@@ -905,8 +890,7 @@ void BasisLu::ftran(SparseVec& v, bool save_spike, SolveHint hint)
     refuse_size();
     return;
   }
-  // longer than m, entries below m: solve a copy of size m (the solves
-  // swap storage with the work vectors, which are of size m), then
+  // longer than m, entries below m: solve a copy of size m, then
   // write it back into v, whose storage and size stay
   ++m_stats_.oversized_solves;
   fit_in(v);
@@ -924,20 +908,13 @@ void BasisLu::ftran_m(SparseVec& v, bool save_spike, SolveHint hint)
   if (v.count < 0) {
     v.rebuild_index();
   }
-  ftran_l(v);
+  load(v, m_pos_);
+  ftran_l();
   const bool ft = m_update_ == UpdateMethod::forrest_tomlin;
   if (ft) {
-    ftran_r(v);
+    ftran_r();
     if (save_spike) {
-      m_spike_.clear();
-      for (Index t = 0; t < v.count; ++t) {
-        const Index i = v.index[t];
-        const double a = v.array[i];
-        if (a != 0.0 && m_spike_.array[i] == 0.0) {
-          m_spike_.push(i, a);
-        }
-      }
-      m_spike_valid_ = true;
+      save_the_spike();
     }
   }
   ftran_u(v);
@@ -976,336 +953,138 @@ void BasisLu::btran_pf(SparseVec& v) noexcept
   }
 }
 
-void BasisLu::btran_u(SparseVec& v)
+void BasisLu::btran_u() noexcept
 {
-  const Index m = m_m_;
-  SparseVec& w = m_work_;  // row space, all zero
-  bool done = false;
-  if (use_hyper(v.count, m_avg_[stage_ut])) {
-    // the list may lag the updates by a few rows: a budget, not a count
-    const std::int64_t limit = search_budget(m_ur_list_.size());
-    const auto adj = [this](Index s) -> std::span<const Index>
-    {
-      const Index r = m_prow_[s];
-      return {m_ur_idx_.data() + m_ur_start_[r],
-              static_cast<std::size_t>(m_ur_len_[r])};
-    };
-    // the search skips the zeros: no tiny value may stay behind
-    zero_tiny_over_pivot(v, /*by_slot=*/true);
-    const Index start = basis_lu_reach(v,
-                                       adj,
-                                       limit,
-                                       m_visit_,
-                                       next_stamp(),
-                                       m_stack_,
-                                       m_stack_pos_,
-                                       m_topo_,
-                                       m,
-                                       0.0);
-    if (start >= 0) {
-      ++m_stats_.hyper_stages;
-      m_stats_.hyper_reach += m - start;
-      Index c = 0;
-      double* va = v.array.data();
-      double* wa = w.array.data();
-      Index* wi = w.index.data();
-      std::int64_t flops = 0;
-      for (Index t = start; t < m; ++t) {
-        const Index s = m_topo_[t];
-        const double cs = va[s];
-        va[s] = 0.0;
-        const Index r = m_prow_[s];
-        if (tiny_over(cs, m_diag_[r])) {
-          continue;
-        }
-        const double wr = cs / m_diag_[r];
-        wa[r] = wr;
-        wi[c++] = r;
-        const Index b = m_ur_start_[r];
-        const Index n = m_ur_len_[r];
-        flops += n;
-        basis_lu_axpy(
-            va, m_ur_idx_.data() + b, m_ur_val_.data() + b, n, wr, m_cancel_);
-      }
-      m_stats_.flops_by_stage[stage_ut] += flops;
-      w.count = c;
-      m_stats_.hyper_nonzero += c;
-      m_stats_.hyper_reach_u += m - start;
-      done = true;
-    } else {
-      ++m_stats_.hyper_bailouts;
-    }
-  }
-  if (!done) {
-    btran_u_dense(v, w);
-  }
-  basis_lu_note_density(m_avg_[stage_ut], w.count, m);
-  std::swap(v.array, w.array);
-  std::swap(v.index, w.index);
-  v.count = w.count;
-  w.count = 0;
-}
-
-void BasisLu::build_ur_list()
-{
-  m_ur_list_.clear();
-  for (Index p = 0; p < m_order_.size(); ++p) {
-    const Index r = m_order_[p];
-    if (r >= 0 && m_ur_len_[r] > 0) {
-      m_ur_list_.push_back(p);
-    }
-  }
-  m_ur_list_dirty_ = false;
-}
-
-void BasisLu::btran_u_dense(SparseVec& v, SparseVec& w)
-{
-  ++m_stats_.dense_stages;
-  ++m_stats_.dense_by_stage[stage_ut];
-  m_stats_.sweep_work +=
-      v.count < 0 ? m_order_.size() : m_ur_list_.size() + v.count;
-  Index c = 0;
-  if (v.count < 0) {
-    // no index list: every pivot, first to last
-    for (const Index r : m_order_) {
-      if (r < 0) {
-        continue;
-      }
-      const Index s = m_pcol_[r];
-      const double cs = v.array[s];
-      if (tiny_over(cs, m_diag_[r])) {
-        v.array[s] = 0.0;
-        continue;
-      }
-      v.array[s] = 0.0;
-      const double wr = cs / m_diag_[r];
-      w.array[r] = wr;
-      w.index[c++] = r;
-      const Index b = m_ur_start_[r];
-      m_stats_.flops_by_stage[stage_ut] += m_ur_len_[r];
-      basis_lu_axpy(v.array.data(),
-                    m_ur_idx_.data() + b,
-                    m_ur_val_.data() + b,
-                    m_ur_len_[r],
-                    wr,
-                    m_cancel_);
-    }
-    w.count = c;
-    return;
-  }
-  if (m_ur_list_dirty_) {
-    build_ur_list();
-  }
-  // only the pivots whose U row is not empty, first to last; the rest
-  // at the end from the index list (as in ftran_u_dense)
-  double* va = v.array.data();
-  double* wa = w.array.data();
-  Index* wi = w.index.data();
-  const Index* order = m_order_.data();
-  const Index* list = m_ur_list_.data();
-  const Index nlist = m_ur_list_.size();
-  Index cnt = v.count;
-  bool fits = true;
+  double* x = m_x_.data();
+  Word* b0 = m_bits0_.data();
+  Word* b1 = m_bits1_.data();
+  const UNode* node = m_urow_.data();
+  const Index* idx = m_ur_idx_.data();
+  const double* val = m_ur_val_.data();
+  const double k = m_cancel_;
   std::int64_t flops = 0;
-  const Index* pcol = m_pcol_.data();
-  for (Index t = 0; t < nlist; ++t) {
-    if (t + sweep_prefetch < nlist) {
-      const Index ra = order[list[t + sweep_prefetch]];
-      if (ra >= 0) {
-        basis_lu_prefetch(va + pcol[ra]);
-      }
-    }
-    const Index r = order[list[t]];
-    if (r < 0) {
-      continue;
-    }
-    const Index s = pcol[r];
-    const double cs = va[s];
-    if (basis_lu_pos_zero(cs)) {
-      continue;
-    }
-    va[s] = 0.0;
-    if (tiny_over(cs, m_diag_[r])) {
-      continue;
-    }
-    const double wr = cs / m_diag_[r];
-    wa[r] = wr;
-    wi[c++] = r;
-    const Index b = m_ur_start_[r];
-    const Index n = m_ur_len_[r];
-    flops += n;
-    if (fits) {
-      fits = basis_lu_axpy_list(va,
-                                v.index.data(),
-                                cnt,
-                                v.size,
-                                m_ur_idx_.data() + b,
-                                m_ur_val_.data() + b,
-                                n,
-                                wr,
-                                m_cancel_);
-    } else {
-      basis_lu_axpy(
-          va, m_ur_idx_.data() + b, m_ur_val_.data() + b, n, wr, m_cancel_);
-    }
-  }
+  Index c = 0;
+  const Index visited =
+      ascend(stage_ut,
+             0,
+             m_order_.size(),
+             [&]<int Queue>(Index p)
+             {
+               const double z = x[p];
+               const UNode& e = node[p];
+               if (tiny_over(z, e.diag)) {
+                 x[p] = 0.0;
+                 return;
+               }
+               ++c;
+               const double w = z / e.diag;
+               x[p] = w;
+               flops += e.len;
+               basis_lu_axpy<Queue>(
+                   x, b0, b1, idx + e.start, val + e.start, e.len, w, k);
+             });
+  m_stats_.hyper_reach += visited;
+  m_stats_.hyper_reach_u += visited;
+  m_stats_.hyper_nonzero += c;
   m_stats_.flops_by_stage[stage_ut] += flops;
-  finish_list(v, cnt, fits);
-  const Index* vi = v.index.data();
-  const Index nv = v.count;
-  for (Index t = 0; t < nv; ++t) {
-    if (t + sweep_prefetch < nv) {
-      const Index sa = vi[t + sweep_prefetch];
-      basis_lu_prefetch(va + sa);
-      basis_lu_prefetch(m_prow_.data() + sa);
-    }
-    const Index s = vi[t];
-    const double cs = va[s];
-    if (basis_lu_pos_zero(cs)) {
-      continue;
-    }
-    va[s] = 0.0;
-    const Index r = m_prow_[s];
-    if (tiny_over(cs, m_diag_[r])) {
-      continue;
-    }
-    wa[r] = cs / m_diag_[r];
-    wi[c++] = r;
-  }
-  w.count = c;
+  basis_lu_note_density(m_avg_[stage_ut], c, m_m_);
 }
 
-void BasisLu::btran_r(SparseVec& v) noexcept
+void BasisLu::btran_r() noexcept
 {
-  m_stats_.sweep_work += m_eta_pivot_.size();
-  for (Index t = m_eta_pivot_.size() - 1; t >= 0; --t) {
-    const double wr = v.array[m_eta_pivot_[t]];
-    if (tiny(wr)) {
-      v.array[m_eta_pivot_[t]] = 0.0;
-      continue;
-    }
-    for (Index q = m_eta_start_[t]; q < m_eta_start_[t + 1]; ++q) {
-      const Index k = m_eta_idx_[q];
-      const double old = v.array[k];
-      v.array[k] = basis_lu_cancel(
-          old, old - (m_eta_val_[q] * wr), m_cancel_, m_stats_.roundoff_drops);
-      push_new(v, k, old);
-    }
-  }
-}
-
-void BasisLu::btran_l(SparseVec& v)
-{
-  const Index nl = m_l_prow_.size();
-  if (nl == 0) {
+  const Index ne = m_n_updates_;
+  if (ne == 0) {
     return;
   }
-  const Index m = m_m_;
-  if (use_hyper(v.count, m_avg_[stage_lt])) {
-    const std::int64_t limit = search_budget(m_lr_list_.size());
-    const auto adj = [this](Index i) -> std::span<const Index>
-    {
-      const Index b = m_lr_start_[i];
-      return {m_lr_idx_.data() + b,
-              static_cast<std::size_t>(m_lr_start_[i + 1] - b)};
-    };
-    zero_tiny(v);  // the search skips them: none may stay behind
-    const Index start = basis_lu_reach(v,
-                                       adj,
-                                       limit,
-                                       m_visit_,
-                                       next_stamp(),
-                                       m_stack_,
-                                       m_stack_pos_,
-                                       m_topo_,
-                                       m,
-                                       m_drop_);
-    if (start >= 0) {
-      ++m_stats_.hyper_stages;
-      m_stats_.hyper_reach += m - start;
-      const double tol = m_drop_;
-      const double fin = m_opts_.drop_tolerance;
-      double* va = v.array.data();
-      Index* vi = v.index.data();
-      Index c = 0;
-      std::int64_t flops = 0;
-      for (Index t = start; t < m; ++t) {
-        const Index i = m_topo_[t];
-        const double xi = va[i];
-        if (std::abs(xi) <= tol) {
-          va[i] = 0.0;
-          continue;
-        }
-        const Index b = m_lr_start_[i];
-        const Index n = m_lr_start_[i + 1] - b;
-        flops += n;
-        basis_lu_axpy(
-            va, m_lr_idx_.data() + b, m_lr_val_.data() + b, n, xi, m_cancel_);
-        // the value of i is final (its predecessors came first): the
-        // final drop happens here, no finish pass
-        const double ax = std::abs(xi);
-        if (ax > fin) {
-          vi[c++] = i;
-        } else {
-          va[i] = 0.0;
-        }
-      }
-      m_stats_.flops_by_stage[stage_lt] += flops;
-      v.count = c;
-      m_pushed_ = false;
-      m_clean_ = true;
-      basis_lu_note_density(m_avg_[stage_lt], v.count, m);
+  double* x = m_x_.data();
+  Word* b0 = m_bits0_.data();
+  const Index* start = m_eta_start_.data();
+  const Index* idx = m_eta_idx_.data();
+  const double* val = m_eta_val_.data();
+  const Index base = m_order_.size() - ne;
+  const auto apply = [&](Index p)
+  {
+    const double w = x[p];
+    x[p] = 0.0;
+    if (w == 0.0 || tiny(w)) {
       return;
     }
-    ++m_stats_.hyper_bailouts;
+    const Index t = p - base;
+    const Index to = m_eta_pivot_[t];
+    x[to] = w;
+    queue_mark(to);
+    m_stats_.sweep_work += start[t + 1] - start[t];
+    for (Index q = start[t]; q < start[t + 1]; ++q) {
+      const Index i = idx[q];
+      const double old = x[i];
+      x[i] = basis_lu_cancel(
+          old, old - (val[q] * w), m_cancel_, m_stats_.roundoff_drops);
+      queue_mark(i);
+    }
+  };
+  if (m_level_ == queue_none) {
+    for (Index p = base + ne - 1; p >= base; --p) {
+      apply(p);
+    }
+    return;
   }
-  ++m_stats_.dense_stages;
-  ++m_stats_.dense_by_stage[stage_lt];
-  m_stats_.sweep_work += m_lr_list_.size();
-  // by rows of L, last pivot first: a row's value is final once the rows
-  // pivoted after it are done; only the rows with multipliers
-  const double tol = m_drop_;
+  // only the moved pivots, the last positions, have a row eta; an eta
+  // writes below its own position
+  for (Index w = word_of(base + ne - 1); w >= word_of(base); --w) {
+    const Word from =
+        w == word_of(base) ? ~Word {0} << bit_no(base) : ~Word {0};
+    Word bits = b0[w] & from;
+    while (bits != 0) {
+      const int b = word_bits - 1 - std::countl_zero(bits);
+      apply(word_start(w) + b);
+      bits = b0[w] & from & (basis_lu_bit(b) - 1);
+    }
+  }
+}
+
+void BasisLu::btran_l(SparseVec& v) noexcept
+{
+  double* x = m_x_.data();
+  Word* b0 = m_bits0_.data();
+  Word* b1 = m_bits1_.data();
   double* va = v.array.data();
-  const Index* list = m_lr_list_.data();
-  Index cnt = v.count;
-  bool fits = cnt >= 0;
+  Index* vi = v.index.data();
+  const LNode* node = m_lrow_.data();
+  const Index* idx = m_lr_idx_.data();
+  const double* val = m_lr_val_.data();
+  const double k = m_cancel_;
+  const double tol = m_drop_;
+  const double fin = m_opts_.drop_tolerance;
   std::int64_t flops = 0;
-  const Index* lr_start = m_lr_start_.data();
-  for (Index t = m_lr_list_.size() - 1; t >= 0; --t) {
-    if (t >= sweep_prefetch) {
-      const Index ia = list[t - sweep_prefetch];
-      basis_lu_prefetch(va + ia);
-      basis_lu_prefetch(lr_start + ia);
-    }
-    const Index i = list[t];
-    const double xi = va[i];
-    if (std::abs(xi) <= tol) {
-      if (!basis_lu_pos_zero(xi)) {
-        va[i] = 0.0;
-      }
-      continue;
-    }
-    const Index b = lr_start[i];
-    const Index n = m_lr_start_[i + 1] - b;
-    flops += n;
-    if (fits) {
-      fits = basis_lu_axpy_list(va,
-                                v.index.data(),
-                                cnt,
-                                v.size,
-                                m_lr_idx_.data() + b,
-                                m_lr_val_.data() + b,
-                                n,
-                                xi,
-                                m_cancel_);
-    } else {
-      basis_lu_axpy(
-          va, m_lr_idx_.data() + b, m_lr_val_.data() + b, n, xi, m_cancel_);
-    }
-  }
+  Index c = 0;
+  // by rows of L, last pivot first: a row's value is final once the rows
+  // pivoted after it are done, so it is handed over at once (the moved
+  // positions past m are zero by now)
+  const Index visited =
+      descend(stage_lt,
+              m_order_.size(),
+              [&]<int Queue>(Index p)
+              {
+                const double z = x[p];
+                x[p] = 0.0;
+                if (std::abs(z) <= tol) {
+                  return;
+                }
+                const LNode& e = node[p];
+                if (std::abs(z) > fin) {
+                  va[e.row] = z;
+                  vi[c++] = e.row;
+                }
+                flops += e.len;
+                basis_lu_axpy<Queue>(
+                    x, b0, b1, idx + e.start, val + e.start, e.len, z, k);
+              });
+  m_stats_.hyper_reach += visited;
   m_stats_.flops_by_stage[stage_lt] += flops;
-  finish_list(v, cnt, fits);
-  basis_lu_note_density(m_avg_[stage_lt], v.count, m);
+  v.count = c;
+  m_pushed_ = false;
+  m_clean_ = true;
+  basis_lu_note_density(m_avg_[stage_lt], c, m_m_);
 }
 
 void BasisLu::btran(SparseVec& v, SolveHint hint)
@@ -1322,8 +1101,7 @@ void BasisLu::btran(SparseVec& v, SolveHint hint)
     refuse_size();
     return;
   }
-  // longer than m, entries below m: solve a copy of size m (the solves
-  // swap storage with the work vectors, which are of size m), then
+  // longer than m, entries below m: solve a copy of size m, then
   // write it back into v, whose storage and size stay
   ++m_stats_.oversized_solves;
   fit_in(v);
@@ -1345,9 +1123,10 @@ void BasisLu::btran_m(SparseVec& v, SolveHint hint)
   if (!ft) {
     btran_pf(v);
   }
-  btran_u(v);
+  load(v, m_spos_);
+  btran_u();
   if (ft) {
-    btran_r(v);
+    btran_r();
   }
   btran_l(v);
   finish_vec(v);
@@ -1492,107 +1271,81 @@ UpdateStatus BasisLu::update_pf(const SparseVec& x, Index slot)
   return update_done();
 }
 
-void BasisLu::u_compact_rows()
+void BasisLu::u_compact(IndexVector<UNode>& node,
+                        IndexVector<Index>& idx,
+                        IndexVector<double>& val,
+                        Index& end)
 {
-  const Index m = m_m_;
-  basis_lu_solve_ensure(m_tmp_idx_, m_ur_end_, m_opts_.storage_headroom);
-  basis_lu_solve_ensure(m_tmp_val_, m_ur_end_, m_opts_.storage_headroom);
-  Index p = 0;
-  for (Index r = 0; r < m; ++r) {
-    const Index b = m_ur_start_[r];
-    const Index len = m_ur_len_[r];
-    for (Index t = 0; t < len; ++t) {
-      m_tmp_idx_[p + t] = m_ur_idx_[b + t];
-      m_tmp_val_[p + t] = m_ur_val_[b + t];
-    }
-    m_ur_start_[r] = p;
-    m_ur_cap_[r] = len;
-    p += len;
-  }
-  std::copy_n(m_tmp_idx_.begin(), p, m_ur_idx_.begin());
-  std::copy_n(m_tmp_val_.begin(), p, m_ur_val_.begin());
-  m_ur_end_ = p;
-  m_uwork_ += m + (2 * static_cast<std::int64_t>(p));
-}
-
-void BasisLu::u_compact_cols()
-{
-  const Index m = m_m_;
-  basis_lu_solve_ensure(m_tmp_idx_, m_uc_end_, m_opts_.storage_headroom);
-  basis_lu_solve_ensure(m_tmp_val_, m_uc_end_, m_opts_.storage_headroom);
   // in pivot order, as finish_factor lays them out
+  basis_lu_solve_ensure(m_tmp_idx_, end, m_opts_.storage_headroom);
+  basis_lu_solve_ensure(m_tmp_val_, end, m_opts_.storage_headroom);
   Index p = 0;
-  for (const Index r : m_order_) {
-    if (r < 0) {
-      continue;
-    }
-    const Index s = m_pcol_[r];
-    const Index b = m_uc_start_[s];
-    const Index len = m_uc_len_[s];
-    for (Index t = 0; t < len; ++t) {
-      m_tmp_idx_[p + t] = m_uc_idx_[b + t];
-      m_tmp_val_[p + t] = m_uc_val_[b + t];
-    }
-    m_uc_start_[s] = p;
-    m_uc_cap_[s] = len;
-    p += len;
+  for (UNode& e : node) {
+    std::copy_n(idx.data() + e.start, e.len, m_tmp_idx_.data() + p);
+    std::copy_n(val.data() + e.start, e.len, m_tmp_val_.data() + p);
+    e.start = p;
+    e.cap = e.len;
+    p += e.len;
   }
-  std::copy_n(m_tmp_idx_.begin(), p, m_uc_idx_.begin());
-  std::copy_n(m_tmp_val_.begin(), p, m_uc_val_.begin());
-  m_uc_end_ = p;
-  for (UcSweep& e : m_ucd_) {
-    if (e.row >= 0) {
-      e.start = m_uc_start_[e.slot];
-    }
-  }
-  m_uwork_ += m + (2 * static_cast<std::int64_t>(p));
+  std::copy_n(m_tmp_idx_.data(), p, idx.data());
+  std::copy_n(m_tmp_val_.data(), p, val.data());
+  end = p;
+  m_uwork_ += m_m_ + (2 * static_cast<std::int64_t>(p));
 }
 
-void BasisLu::u_row_room(Index r, Index extra)
+void BasisLu::u_room(IndexVector<UNode>& node,
+                     IndexVector<Index>& idx,
+                     IndexVector<double>& val,
+                     Index& end,
+                     Index cap)
 {
-  const Index len = m_ur_len_[r];
-  if (len + extra <= m_ur_cap_[r]) {
-    return;
-  }
-  const Index cap = len + extra + std::max<Index>(4, len / 2);
-  if (m_ur_end_ + cap > m_ur_idx_.size()) {
-    u_compact_rows();
-    if (m_ur_end_ + cap > m_ur_idx_.size()) {
-      basis_lu_solve_ensure(
-          m_ur_idx_, m_ur_end_ + cap, m_opts_.storage_headroom);
-      basis_lu_solve_ensure(
-          m_ur_val_, m_ur_end_ + cap, m_opts_.storage_headroom);
+  if (end + cap > idx.size()) {
+    u_compact(node, idx, val, end);
+    if (end + cap > idx.size()) {
+      basis_lu_solve_ensure(idx, end + cap, m_opts_.storage_headroom);
+      basis_lu_solve_ensure(val, end + cap, m_opts_.storage_headroom);
     }
   }
-  const Index b = m_ur_start_[r];
-  const Index nb = m_ur_end_;
+}
+
+void BasisLu::u_row_grow(Index p)
+{
+  const Index len = m_urow_[p].len;
+  const Index cap = len + 1 + std::max<Index>(4, len / 2);
+  u_room(m_urow_, m_ur_idx_, m_ur_val_, m_ur_end_, cap);
+  UNode& e = m_urow_[p];
+  std::copy_n(m_ur_idx_.data() + e.start, len, m_ur_idx_.data() + m_ur_end_);
+  std::copy_n(m_ur_val_.data() + e.start, len, m_ur_val_.data() + m_ur_end_);
   m_uwork_ += len;
-  for (Index t = 0; t < len; ++t) {
-    m_ur_idx_[nb + t] = m_ur_idx_[b + t];
-    m_ur_val_[nb + t] = m_ur_val_[b + t];
-  }
-  m_ur_start_[r] = nb;
-  m_ur_cap_[r] = cap;
+  e.start = m_ur_end_;
+  e.cap = cap;
   m_ur_end_ += cap;
 }
 
-void BasisLu::u_col_room(Index s, Index extra)
+void BasisLu::size_positions(Index n)
 {
-  // a new column replaces the old one wholesale: fresh room at the end
-  m_uc_len_[s] = 0;
-  m_uc_cap_[s] = 0;
-  if (m_uc_end_ + extra > m_uc_idx_.size()) {
-    u_compact_cols();
-    if (m_uc_end_ + extra > m_uc_idx_.size()) {
-      basis_lu_solve_ensure(
-          m_uc_idx_, m_uc_end_ + extra, m_opts_.storage_headroom);
-      basis_lu_solve_ensure(
-          m_uc_val_, m_uc_end_ + extra, m_opts_.storage_headroom);
-    }
+  // whole words of the queue; x last: its size says that all are there
+  if (n <= m_x_.size()) {
+    return;
   }
-  m_uc_start_[s] = m_uc_end_;
-  m_uc_cap_[s] = extra;
-  m_uc_end_ += extra;
+  const Index n0 = words_for(n);
+  const Index n1 = words_for(n0);
+  m_bits0_.resize(word_start(n1), Word {0});
+  m_bits1_.resize(n1, Word {0});
+  m_eta_bits0_.resize(word_start(n1), Word {0});
+  m_eta_bits1_.resize(n1, Word {0});
+  m_moved_bits0_.resize(word_start(n1), Word {0});
+  m_moved_bits1_.resize(n1, Word {0});
+  m_moved_to_.resize(n);
+  m_heap_.resize(n);
+  m_wk_.resize(n, 0.0);
+  if (m_visit_.size() < n) {
+    m_visit_.resize(n, 0U);
+  }
+  m_spike_.index.resize(n);
+  m_spike_.array.resize(n, 0.0);
+  m_spike_.size = n;
+  m_x_.resize(n, 0.0);
 }
 
 UpdateStatus BasisLu::update(Index slot, double alpha, double scale)
@@ -1621,9 +1374,11 @@ UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
   if (!m_spike_valid_) {
     return UpdateStatus::invalid;
   }
-  const Index r = m_prow_[slot];
-  const double d_old = m_diag_[r];
-  // 1. the row eta: eliminate row r right of its pivot, in pivot order
+  const Index o = m_spos_[slot];  // the pivot's position, and its new one
+  const Index at_end = m_order_.size();
+  size_positions(at_end + 1);
+  const double d_old = m_urow_[o].diag;
+  // 1. the row eta: eliminate row o right of its pivot, in pivot order
   //    (a heap of positions), read-only on the factors
   const std::uint32_t st = next_stamp();
   m_eta_tmp_idx_.clear();
@@ -1632,49 +1387,47 @@ UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
   const auto heap_push = [&](Index j)
   {
     ++m_uwork_;
-    m_heap_[hn++] = m_pos_[m_prow_[j]];
+    m_heap_[hn++] = j;
     std::push_heap(m_heap_.begin(), m_heap_.begin() + hn, std::greater<> {});
   };
   double row_max = std::abs(d_old);
   {
-    const Index b = m_ur_start_[r];
-    for (Index t = 0; t < m_ur_len_[r]; ++t) {
-      const Index j = m_ur_idx_[b + t];
-      row_max = std::max(row_max, std::abs(m_ur_val_[b + t]));
-      m_wk_[j] = m_ur_val_[b + t];
+    const UNode& e = m_urow_[o];
+    for (Index t = 0; t < e.len; ++t) {
+      const Index j = m_ur_idx_[e.start + t];
+      const double a = m_ur_val_[e.start + t];
+      row_max = std::max(row_max, std::abs(a));
+      m_wk_[j] = a;
       m_visit_[j] = st;
       heap_push(j);
     }
   }
-  double emax = 0.0;
   while (hn > 0) {
     std::pop_heap(m_heap_.begin(), m_heap_.begin() + hn, std::greater<> {});
-    const Index k = m_order_[m_heap_[--hn]];
-    const Index j = m_pcol_[k];
-    const double val = m_wk_[j];
-    m_wk_[j] = 0.0;
+    const Index k = m_heap_[--hn];
+    const double val = m_wk_[k];
+    m_wk_[k] = 0.0;
     ++m_uwork_;
     if (val == 0.0) {
       continue;
     }
-    m_uwork_ += m_ur_len_[k];
-    const double e = val / m_diag_[k];
-    emax = std::max(emax, std::abs(e));
+    const UNode& e = m_urow_[k];
+    m_uwork_ += e.len;
+    const double f = val / e.diag;
     m_eta_tmp_idx_.push_back(k);
-    m_eta_tmp_val_.push_back(e);
-    const Index b = m_ur_start_[k];
-    for (Index t = 0; t < m_ur_len_[k]; ++t) {
-      const Index j2 = m_ur_idx_[b + t];
-      if (m_visit_[j2] != st) {
-        m_visit_[j2] = st;
-        heap_push(j2);
+    m_eta_tmp_val_.push_back(f);
+    for (Index t = 0; t < e.len; ++t) {
+      const Index j = m_ur_idx_[e.start + t];
+      if (m_visit_[j] != st) {
+        m_visit_[j] = st;
+        heap_push(j);
       }
-      m_wk_[j2] -= e * m_ur_val_[b + t];
+      m_wk_[j] -= f * m_ur_val_[e.start + t];
     }
   }
   // 2. the new diagonal and its check against the FTRAN pivot (the
   //    spike of the entering column is scale times the saved one)
-  double d_new = m_spike_.array[r];
+  double d_new = m_spike_.array[o];
   double term_max = std::abs(d_new);
   for (Index t = 0; t < m_eta_tmp_idx_.size(); ++t) {
     const double term = m_eta_tmp_val_[t] * m_spike_.array[m_eta_tmp_idx_[t]];
@@ -1702,113 +1455,95 @@ UpdateStatus BasisLu::update_ft(Index slot, double alpha, double scale)
     return UpdateStatus::unstable;
   }
   m_stats_.max_update_error = std::max(m_stats_.max_update_error, err);
-  // 3. remove the old column of slot from the rows that hold it
+  // 3. remove the old column from the rows that hold it, and row o from
+  //    the columns that hold it
+  const auto unlink = [this](const UNode& line,
+                             const IndexVector<Index>& line_idx,
+                             IndexVector<UNode>& node,
+                             IndexVector<Index>& idx,
+                             IndexVector<double>& val,
+                             Index what)
   {
-    const Index b = m_uc_start_[slot];
-    for (Index t = 0; t < m_uc_len_[slot]; ++t) {
-      const Index i = m_uc_idx_[b + t];
-      const Index rb = m_ur_start_[i];
-      Index& rl = m_ur_len_[i];
-      m_uwork_ += rl;
-      for (Index q = 0; q < rl; ++q) {
-        if (m_ur_idx_[rb + q] == slot) {
-          m_ur_idx_[rb + q] = m_ur_idx_[rb + rl - 1];
-          m_ur_val_[rb + q] = m_ur_val_[rb + rl - 1];
-          --rl;
+    for (Index t = 0; t < line.len; ++t) {
+      UNode& e = node[line_idx[line.start + t]];
+      Index* i = idx.data() + e.start;
+      double* a = val.data() + e.start;
+      m_uwork_ += e.len;
+      for (Index q = 0; q < e.len; ++q) {
+        if (i[q] == what) {
+          --e.len;
+          i[q] = i[e.len];
+          a[q] = a[e.len];
           break;
         }
       }
     }
-    m_u_nnz_ -= m_uc_len_[slot];
-    m_uc_len_[slot] = 0;
-    if (const Index e = m_ucd_of_slot_[slot]; e >= 0) {
-      m_ucd_[static_cast<std::size_t>(e)].row = -1;  // the old column
-      m_ucd_[static_cast<std::size_t>(e)].len = 0;
-      m_ucd_of_slot_[slot] = -1;
-    }
-  }
-  // 4. remove row r from the columns that hold it
-  {
-    const Index b = m_ur_start_[r];
-    for (Index t = 0; t < m_ur_len_[r]; ++t) {
-      const Index j = m_ur_idx_[b + t];
-      const Index cb = m_uc_start_[j];
-      Index& cl = m_uc_len_[j];
-      m_uwork_ += cl;
-      for (Index q = 0; q < cl; ++q) {
-        if (m_uc_idx_[cb + q] == r) {
-          m_uc_idx_[cb + q] = m_uc_idx_[cb + cl - 1];
-          m_uc_val_[cb + q] = m_uc_val_[cb + cl - 1];
-          --cl;
-          if (const Index e = m_ucd_of_slot_[j]; e >= 0) {
-            m_ucd_[static_cast<std::size_t>(e)].len = cl;
-          }
-          break;
-        }
-      }
-    }
-    m_u_nnz_ -= m_ur_len_[r];
-    m_ur_len_[r] = 0;
-  }
-  // 5. the spike is the new column of slot (row r is its diagonal)
-  {
+    m_u_nnz_ -= line.len;
+  };
+  unlink(m_ucol_[o], m_uc_idx_, m_urow_, m_ur_idx_, m_ur_val_, o);
+  unlink(m_urow_[o], m_ur_idx_, m_ucol_, m_uc_idx_, m_uc_val_, o);
+  m_ucol_[o].len = 0;
+  m_urow_[o].len = 0;
+  // 4. the spike is the new column, its pivot last in the order
+  const Index room = m_spike_.count;
+  u_room(m_ucol_, m_uc_idx_, m_uc_val_, m_uc_end_, room);
+  const double tol = m_opts_.drop_tolerance;
+  Index end = m_uc_end_;
+  for (Index t = 0; t < m_spike_.count; ++t) {
+    const Index i = m_spike_.index[t];
+    const double a = scale * m_spike_.array[i];
     // an entry of U row i ends up divided by the pivot of that row
-    const double tol = m_opts_.drop_tolerance;
-    const auto kept = [&](Index i, double a)
+    if (i == o || a == 0.0
+        || (std::abs(a) <= tol
+            && std::abs(a) <= tol * std::abs(m_urow_[i].diag)))
     {
-      return i != r && a != 0.0
-          && (std::abs(a) > tol || std::abs(a) > tol * std::abs(m_diag_[i]));
-    };
-    Index n = 0;
-    for (Index t = 0; t < m_spike_.count; ++t) {
-      const Index i = m_spike_.index[t];
-      n += kept(i, scale * m_spike_.array[i]) ? 1 : 0;
+      continue;
     }
-    u_col_room(slot, n);
-    m_u_nnz_ += n;
-    const Index cb = m_uc_start_[slot];
-    for (Index t = 0; t < m_spike_.count; ++t) {
-      const Index i = m_spike_.index[t];
-      const double a = scale * m_spike_.array[i];
-      if (!kept(i, a)) {
-        continue;
-      }
-      m_uc_idx_[cb + m_uc_len_[slot]] = i;
-      m_uc_val_[cb + m_uc_len_[slot]] = a;
-      ++m_uc_len_[slot];
-      if (m_ur_len_[i] == 0) {
-        m_ur_list_dirty_ = true;  // a row gains its first entry
-      }
-      u_row_room(i, 1);
-      const Index at = m_ur_start_[i] + m_ur_len_[i]++;
-      m_ur_idx_[at] = slot;
-      m_ur_val_[at] = a;
+    m_uc_idx_[end] = i;
+    m_uc_val_[end] = a;
+    ++end;
+    if (m_urow_[i].len == m_urow_[i].cap) {
+      u_row_grow(i);
     }
+    UNode& e = m_urow_[i];
+    const Index at = e.start + e.len++;
+    m_ur_idx_[at] = at_end;
+    m_ur_val_[at] = a;
   }
-  // 6. the pivot moves to the end of the order
+  const Index n = end - m_uc_end_;
+  m_ucol_.push_back({
+      .diag = d_new,
+      .start = m_uc_end_,
+      .len = n,
+      .cap = n,
+      .slot = slot,
+  });
+  m_urow_.push_back({
+      .diag = d_new,
+      .start = m_ur_end_,
+      .len = 0,
+      .cap = 0,
+      .slot = slot,
+  });
+  m_uc_end_ = end;
+  m_u_nnz_ += n;
+  const Index r = m_prow_[slot];
   m_diag_[r] = d_new;
-  m_order_[m_pos_[r]] = -1;
-  m_pos_[r] = m_order_.push_back(r);
-  if (m_uc_len_[slot] > 0) {
-    m_ucd_of_slot_[slot] = static_cast<Index>(m_ucd_.size());
-    m_ucd_.push_back({
-        .row = r,
-        .slot = slot,
-        .start = m_uc_start_[slot],
-        .len = m_uc_len_[slot],
-        .diag = d_new,
-    });
+  m_order_[o] = -1;
+  m_order_.push_back(r);
+  m_spos_[slot] = at_end;
+  // 5. the move (and its row eta) joins the R file
+  const auto mark_eta = [this](Index p)
+  { basis_lu_mark<queue_both>(m_eta_bits0_.data(), m_eta_bits1_.data(), p); };
+  basis_lu_mark<queue_both>(m_moved_bits0_.data(), m_moved_bits1_.data(), o);
+  m_moved_to_[o] = at_end;
+  for (Index t = 0; t < m_eta_tmp_idx_.size(); ++t) {
+    m_eta_idx_.push_back(m_eta_tmp_idx_[t]);
+    m_eta_val_.push_back(m_eta_tmp_val_[t]);
+    mark_eta(m_eta_tmp_idx_[t]);
   }
-  // 7. the row eta joins the R file
-  if (!m_eta_tmp_idx_.empty()) {
-    for (Index t = 0; t < m_eta_tmp_idx_.size(); ++t) {
-      m_eta_idx_.push_back(m_eta_tmp_idx_[t]);
-      m_eta_col_[m_eta_tmp_idx_[t]] = 1;
-      m_eta_val_.push_back(m_eta_tmp_val_[t]);
-    }
-    m_eta_pivot_.push_back(r);
-    m_eta_start_.push_back(m_eta_idx_.size());
-  }
+  m_eta_pivot_.push_back(o);
+  m_eta_start_.push_back(m_eta_idx_.size());
   m_spike_.clear();
   return update_done();
 }

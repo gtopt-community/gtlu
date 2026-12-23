@@ -18,11 +18,12 @@
  *   described by Suhl and Suhl [2]: an LP basis is mostly triangular, so
  *   only the kernel needs a numerical pivot search.
  * - `ftran` (B x = a, a column, result by slot) and `btran` (B^T y = c,
- *   c by slot, result by row) on a `SparseVec`: Gilbert–Peierls [3]
- *   depth-first reach on the graph of each triangular factor, so a
- *   sparse right-hand side costs time proportional to the flops, not to
- *   m; switched to the dense sweep per stage by the predicted density of
- *   the result, as in Hall and McKinnon [4].
+ *   c by slot, result by row) on a `SparseVec`: each triangular factor
+ *   visits only the pivots with a nonzero, taken in order from a bit
+ *   set, so a sparse right-hand side costs time proportional to the
+ *   flops (the aim of Gilbert and Peierls [3], who search the graph of
+ *   the factor first); switched to the dense sweep per stage by the
+ *   predicted density of the result, as in Hall and McKinnon [4].
  * - `update`: replaces the column of one slot by the entering column
  *   whose FTRAN the caller just made (`ftran(v, true)`).  Forrest–Tomlin
  *   [5]: the spike L^-1 a_q replaces the column of U, the row of the
@@ -136,9 +137,8 @@ struct SparseVec
   /// struct's invariant must hold for the adopted content.
   void adopt(Storage&& s);
   /// Hands the storage back (moved out, O(1)) and leaves this vector
-  /// empty (size 0).  After a solve the buffers may be the solver's
-  /// former workspace (the solves exchange buffers instead of copying):
-  /// same sizes, same contents as the solved vector.
+  /// empty (size 0).  After a solve they are the buffers handed
+  /// in, with the solved vector.
   [[nodiscard]] Storage release() noexcept;
   [[nodiscard]] std::span<const Index> nonzeros() const noexcept
   {
@@ -172,7 +172,7 @@ enum class SolveMode : std::uint8_t
 {
   automatic,  ///< by the predicted density (Hall–McKinnon)
   dense,  ///< always the O(m + flops) sweep
-  hypersparse,  ///< always the depth-first reach (O(flops))
+  hypersparse,  ///< always by the queue of nonzeros (O(flops))
 };
 
 struct BasisLuOptions
@@ -250,11 +250,10 @@ struct BasisLuOptions
   /// `automatic`: the hypersparse sweep of a stage runs when the input
   /// density (count / m) is below this and the predicted output density
   /// too (Hall and McKinnon 2005).
-  double hyper_density {0.10};
-  /// A hypersparse search that examines more than this times the length
-  /// of the stage's dense sweep (its pivots with work) stops, and the
-  /// dense sweep runs.
-  double hyper_budget {0.5};
+  double hyper_density {0.3};
+  /// A hypersparse stage that has visited more than this times m pivots
+  /// goes on as the dense sweep.
+  double hyper_budget {0.3};
   /// Work storage whose size follows the factor (B, kernel, L, U and
   /// their temporaries) is grown to this times the size the current
   /// factor needs, and written once, so the refactors of a basis whose
@@ -300,7 +299,7 @@ struct BasisLuStats
   /// transposes counted separately).
   std::int64_t hyper_stages {0};
   std::int64_t dense_stages {0};
-  std::int64_t hyper_bailouts {0};  ///< reach too large, dense instead
+  std::int64_t hyper_bailouts {0};  ///< went on as a dense sweep
   std::int64_t eta_skips {0};  ///< FTRAN R stages skipped (no eta read)
   /// entries the cancellation test zeroed in the update-file stages (R
   /// and PF etas); the triangular sweeps do not count theirs (counting
@@ -317,9 +316,9 @@ struct BasisLuStats
   Index work_u_cols {0};
   Index work_u_rows {0};
   Index work_l_rows {0};
-  /// Nodes reached by the hypersparse searches (all stages), and of the
-  /// U / U^T stages the nodes reached and those with a nonzero value:
-  /// the gap is numerical cancellation the structural search cannot see.
+  /// Pivots visited (all stages), and of the U / U^T stages the pivots
+  /// visited and those whose result was kept: the gap is what became
+  /// zero or small on the way.
   std::int64_t hyper_reach {0};
   /// Work estimates in one unit, about 7 instructions (for a simplex
   /// code's refactor clock, as HiGHS's synthetic ticks): the last factor
@@ -364,7 +363,7 @@ inline constexpr std::size_t max_density_streams = 4;
 /// 2005).  A caller that solves several kinds of right-hand side (the
 /// entering column, the DSE row, the BFRT column, the pivotal row...)
 /// spoils one shared running average: the sparse kinds then take dense
-/// sweeps and the dense ones hypersparse searches.
+/// sweeps and the dense ones hypersparse stages.
 struct SolveHint
 {
   /// Caller's predicted output density (fraction of m, as HiGHS'
@@ -539,16 +538,26 @@ private:
 
   // ---- solves ----
   [[nodiscard]] bool use_hyper(Index in_count, double& avg) const noexcept;
+  // The queue of pivots a triangular stage has still to visit
+  // (basis_lu_solve.cpp): what is kept of it, and the visits in order.
+  void start_stage(double avg) noexcept;
+  void note_stage(std::size_t stage) noexcept;
+  void drop_queue(int queue) noexcept;
+  void queue_mark(Index p) noexcept
+  {
+    if (m_level_ > 0) {
+      m_bits0_[p >> 6] |= std::uint64_t {1} << (p & 63);
+      m_bits1_[p >> 12] |= std::uint64_t {m_level_ > 1} << ((p >> 6) & 63);
+    }
+  }
+  /// visited pivots after which a stage goes on as a dense sweep
+  [[nodiscard]] Index sweep_from() const noexcept;
+  template<class F>
+  Index ascend(std::size_t stage, Index lo, Index hi, const F& f);
+  template<class F>
+  Index descend(std::size_t stage, Index hi, const F& f);
   void begin_hint(SolveHint hint) noexcept;
   void end_hint() noexcept;
-  /// A value at the roundoff level: dropped inside the solves, so that it
-  /// spreads no fill (the drop tolerance of the results).
-  void zero_tiny(SparseVec& v) const noexcept;
-  /// The same for values still to be divided by the pivots: v by row
-  /// (`by_slot` false: FTRAN) or by slot (BTRAN).
-  void zero_tiny_over_pivot(SparseVec& v, bool by_slot) const noexcept;
-  void finish_list(SparseVec& v, Index cnt, bool fits) noexcept;
-  [[nodiscard]] std::int64_t search_budget(Index dense_len) const noexcept;
   [[nodiscard]] bool tiny(double x) const noexcept
   {
     return std::abs(x) <= m_drop_;
@@ -559,17 +568,19 @@ private:
   {
     return tiny(z) && std::abs(z) <= m_drop_ * std::abs(d);
   }
-  void ftran_l(SparseVec& v);
-  void ftran_r(SparseVec& v) noexcept;
-  void ftran_u(SparseVec& v);
-  void ftran_u_dense(SparseVec& v, SparseVec& w);
-  void build_ur_list();
+  /// The right-hand side into the work vector, by pivot position, and
+  /// its positions into the queue; `v` is left zero.
+  void load(SparseVec& v, const IndexVector<Index>& position) noexcept;
+  [[nodiscard]] bool l_tiny(double z, Index p) const noexcept;
+  void ftran_l() noexcept;
+  void ftran_r() noexcept;
+  void save_the_spike();
+  void ftran_u(SparseVec& v) noexcept;
   void ftran_pf(SparseVec& v) noexcept;
   void btran_pf(SparseVec& v) noexcept;
-  void btran_u(SparseVec& v);
-  void btran_u_dense(SparseVec& v, SparseVec& w);
-  void btran_r(SparseVec& v) noexcept;
-  void btran_l(SparseVec& v);
+  void btran_u() noexcept;
+  void btran_r() noexcept;
+  void btran_l(SparseVec& v) noexcept;
   void finish_vec(SparseVec& v) noexcept;
   /// k = c · eps of the cancellation test (c = `roundoff_drop`, >= 0)
   [[nodiscard]] static double cancel_tolerance(
@@ -594,10 +605,34 @@ private:
   void fit_out(SparseVec& v);
   void ftran_m(SparseVec& v, bool save_spike, SolveHint hint);
   void btran_m(SparseVec& v, SolveHint hint);
-  void u_row_room(Index r, Index extra);
-  void u_col_room(Index s, Index extra);
-  void u_compact_rows();
-  void u_compact_cols();
+  /// One pivot of U: its column (or its row) without the diagonal.
+  struct UNode
+  {
+    double diag;
+    Index start;
+    Index len;
+    Index cap;
+    Index slot;
+  };
+  /// One pivot of L: its column (or its row), and the row it pivots.
+  struct LNode
+  {
+    Index start;
+    Index len;
+    Index row;
+  };
+  void u_compact(IndexVector<UNode>& node,
+                 IndexVector<Index>& idx,
+                 IndexVector<double>& val,
+                 Index& end);
+  void u_room(IndexVector<UNode>& node,
+              IndexVector<Index>& idx,
+              IndexVector<double>& val,
+              Index& end,
+              Index cap);
+  void u_row_grow(Index p);
+  /// Makes room for `n` pivot positions in the solve workspaces.
+  void size_positions(Index n);
 
   BasisLuOptions m_opts_ {};
   BasisLuStats m_stats_ {};
@@ -610,20 +645,30 @@ private:
   IndexVector<Index> m_prow_ {}, m_pcol_ {};
   IndexVector<double> m_diag_ {};
   IndexVector<Index> m_order_ {};  ///< pivot rows by position, −1 dead
-  IndexVector<Index> m_pos_ {};  ///< position of a pivot row in m_order_
+  IndexVector<Index> m_pos_ {};  ///< position of a pivot row in the factor
+  IndexVector<Index> m_spos_ {};  ///< current position of a slot's pivot
 
-  // L: columns in pivot order (eta form), and row-wise for btran
+  // The factors, indexed by pivot position throughout.  An update gives
+  // the pivot it moves to the end of the order a new position; no other
+  // position changes, and nothing refers to the old one any more except
+  // L, which keeps the positions of the factor.
+
+  // L: columns as recorded (m_l_start_ / m_l_prow_ by L column), and by
+  // row for btran
   IndexVector<Index> m_l_start_ {}, m_l_idx_ {}, m_l_prow_ {};
   IndexVector<double> m_l_val_ {};
-  IndexVector<Index> m_l_of_row_ {};  ///< L column of a pivot row, −1
-  IndexVector<Index> m_lr_start_ {}, m_lr_idx_ {};  ///< by row: pivot rows
+  IndexVector<LNode> m_lcol_ {}, m_lrow_ {};
+  IndexVector<Index> m_lr_idx_ {};
   IndexVector<double> m_lr_val_ {};
+  Index m_l_first_ {0};  ///< the pivots with an L column lie in
+  Index m_l_last_ {0};  ///< [m_l_first_, m_l_last_)
 
-  // U off-diagonal: by slot (rows) and by row (slots), with room
-  IndexVector<Index> m_uc_start_ {}, m_uc_len_ {}, m_uc_cap_ {};
+  // U off-diagonal: by column and by row, with room
+  IndexVector<UNode> m_ucol_ {}, m_urow_ {};
+  IndexVector<Index> m_uc_len_ {};  ///< factor: U column counts by slot
   IndexVector<Index> m_uc_idx_ {};
   IndexVector<double> m_uc_val_ {};
-  IndexVector<Index> m_ur_start_ {}, m_ur_len_ {}, m_ur_cap_ {};
+  IndexVector<Index> m_ur_start_ {}, m_ur_len_ {};  ///< factor: by row
   IndexVector<Index> m_ur_idx_ {};
   IndexVector<double> m_ur_val_ {};
 
@@ -632,8 +677,12 @@ private:
   IndexVector<Index> m_eta_idx_ {};
   IndexVector<double> m_eta_val_ {};
   IndexVector<double> m_eta_alpha_ {};  ///< PF pivot
-  /// positions some FT row eta reads (FTRAN skips the R stage otherwise)
-  IndexVector<std::uint8_t> m_eta_col_ {};
+  /// positions some row eta reads, and the ones an update moved (with
+  /// the position each went to), as bit sets like the queue: no common
+  /// bit, nothing to do in the R stage of an FTRAN
+  IndexVector<std::uint64_t> m_eta_bits0_ {}, m_eta_bits1_ {};
+  IndexVector<std::uint64_t> m_moved_bits0_ {}, m_moved_bits1_ {};
+  IndexVector<Index> m_moved_to_ {};
   IndexVector<Index> m_eta_tmp_idx_ {};  ///< the eta being built
   IndexVector<double> m_eta_tmp_val_ {};
 
@@ -671,34 +720,18 @@ private:
   // recorded factor (built pivot by pivot)
   IndexVector<Index> m_def_slots_ {}, m_def_rows_ {};
 
-  // solve workspaces
-  SparseVec m_work_ {};
+  // solve workspaces, by pivot position; zero between the calls
+  IndexVector<double> m_x_ {};  ///< the vector being solved
+  /// The queue of the sparse stages: a bit per position that may be
+  /// nonzero, and a bit per nonzero word of it.
+  IndexVector<std::uint64_t> m_bits0_ {}, m_bits1_ {};
   SparseVec m_dense_ {};  ///< the dense-span solves
   IndexVector<std::uint32_t> m_visit_ {};
-  IndexVector<Index> m_stack_ {}, m_stack_pos_ {}, m_topo_ {};
   IndexVector<Index> m_heap_ {};
-  // the dense sweeps visit only the pivots with work: positions (in
-  // m_order_, ascending) whose U column / U row is not empty, and the
-  // rows with a nonempty L row in factor order; supersets, kept by the
-  // updates (the row list is rebuilt when a row gains its first entry)
-  /// The FTRAN U dense sweep, one entry per pivot with a nonempty U
-  /// column in pivot order (its row, slot, column storage and pivot), so
-  /// that the sweep reads them in one stream instead of gathering four
-  /// row- and slot-indexed arrays per pivot; a dead entry (row −1) is
-  /// the old column of a slot an update replaced.  Kept by the updates
-  /// (column lengths, compaction) as m_uc_start_ / m_uc_len_.
-  struct UcSweep
-  {
-    Index row;
-    Index slot;
-    Index start;
-    Index len;
-    double diag;
-  };
-  std::vector<UcSweep> m_ucd_ {};
-  IndexVector<Index> m_ucd_of_slot_ {};  ///< entry of a slot, −1 none
-  IndexVector<Index> m_ur_list_ {};
-  IndexVector<Index> m_lr_list_ {};
+  Index m_in_count_ {0};  ///< entries of the right-hand side
+  /// what the queue holds of the nonzeros of m_x_: 2 both levels, 1 the
+  /// positions only, 0 nothing
+  int m_level_ {0};
 
   // scalars, grouped by size (no padding)
   std::array<double, 4> m_avg_ {};  ///< predicted density per stage
@@ -739,7 +772,6 @@ private:
   bool m_factored_ {false};
   bool m_pushed_ {false};  ///< a solve listed a position (maybe twice)
   bool m_spike_valid_ {false};
-  bool m_ur_list_dirty_ {false};
   bool m_last_solve_ok_ {true};
   SparseVec m_fit_;  ///< size-m copy of a longer solve vector
 };

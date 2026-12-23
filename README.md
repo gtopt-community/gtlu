@@ -81,7 +81,7 @@ meant for any code that refactors the same pattern repeatedly.
 - **simplex basis factorisation** (`gtlu::BasisLu`,
   `<gtlu/basis_lu.hpp>`): the basis B of a revised simplex method
   factored by a triangular phase plus a Markowitz kernel (Suhl–Suhl),
-  hypersparse FTRAN / BTRAN on sparse vectors (Gilbert–Peierls reach,
+  hypersparse FTRAN / BTRAN on sparse vectors (bit-set queue of nonzeros,
   dense/hypersparse switch by predicted density as in Hall–McKinnon), the
   Forrest–Tomlin update with a stability check and an update limit (the
   product form as a baseline), a refactor that reuses the current order,
