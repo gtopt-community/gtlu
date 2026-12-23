@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
   gtopt-lu
-  VERSION 0.2.0
+  VERSION 0.3.0
   DESCRIPTION "Sparse LU factorisation with pluggable backends"
   HOMEPAGE_URL "https://github.com/gtopt-community/gtopt-lu"
   LANGUAGES CXX)
