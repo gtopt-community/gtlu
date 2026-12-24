@@ -25,10 +25,11 @@ follows [Semantic Versioning](https://semver.org/).
 - `BasisLuStats::last_solve_work` and the sums of it are recalibrated
   to the faster solves (about 0.6 times the former values), so a clock
   that compares them with `factor_work` refactors less often.
-- `BasisLu::factor` takes about 30 to 50 % fewer cycles on LP bases: the
-  logicals are pivoted and the matrix checked in the passes that gather
-  it, later passes run over the active rows and columns only, and the
-  kernel keeps one record per line in a numbering of its own.
+- `BasisLu::factor` takes 19 to 60 % fewer cycles per call on 26 recorded
+  windows of LP bases (36 % in geometric mean): the logicals are pivoted
+  and the matrix checked in the passes that gather it, later passes run
+  over the active rows and columns only, and the kernel keeps one record
+  per line in a numbering of its own.
 - `BasisLu::refactor` becomes a `factor` (counted in
   `refactor_fallbacks`) when the old order costs more than four times
   the last one.
@@ -38,7 +39,7 @@ follows [Semantic Versioning](https://semver.org/).
   tests, refusals and growth statistics are the ones of before; a
   matrix the schedule's tests do not accept goes to the row kernel.  In
   a pair the sum of a row of U ends with the entry next to the
-  diagonal, so solutions differ from those of 0.2 in the last bits.
+  diagonal, so solutions differ from those of 0.3 in the last bits.
   The symbolic object grows by the schedule.
 - The column order of `Options::threshold_fallback` is computed by the
   first factor that falls back, not by `analyze`.
@@ -52,6 +53,13 @@ follows [Semantic Versioning](https://semver.org/).
   Inf of a right-hand side and a solution are vectorised.
 - `MultiSolver` keeps its index maps over a refactor in the static order,
   and `LowRankUpdate` reads only the nonzero rows of U and V.
+- Whole dual simplex solves in HiGHS-dse, `BasisLu` against HFactor, six
+  random seeds per LP: 8 to 18 % fewer cycles on an SDDP phase, two
+  stages of a two-year hydrothermal case and a unit commitment
+  relaxation, on every seed; no clear win on two distribution expansion
+  LPs, whose iteration paths vary too much; about 2 % (d2q06c) and 12 %
+  (pilot) more on two Netlib LPs.  Table in
+  `docs/simplex-integration.md`.
 
 ## [0.3.0] - 2026-12-23
 

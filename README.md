@@ -85,12 +85,12 @@ meant for any code that refactors the same pattern repeatedly.
   dense/hypersparse switch by predicted density as in Hall–McKinnon), the
   Forrest–Tomlin update with a stability check and an update limit (the
   product form as a baseline), a refactor that reuses the current order,
-  singular-basis reporting or repair.  Within 0.95 to 1.19 times the
-  instructions per simplex step of HiGHS HFactor on replayed LP basis
-  paths of 18k to 99k rows (0.88 to 1.2 times its wall time), 1.07 in
-  geometric mean on recorded HiGHS
-  sequences of 29 Netlib / MIPLIB / Mittelmann problems; at the update limit call `factor()`, which
-  beat `refactor()` on every path.  Integration notes for HiGHS and
+  singular-basis reporting or repair.  In whole HiGHS dual
+  simplex solves over six random seeds it takes 8 to 18 % fewer cycles
+  than HFactor on four power-system LPs; it shows no clear win on two
+  distribution expansion LPs and is slower on two Netlib LPs, d2q06c by
+  about 2 % and pilot by about 12 %.  At the update limit call
+  `factor()`, which beat `refactor()` on every path.  Integration notes for HiGHS and
   cuOpt: [docs/simplex-integration.md](docs/simplex-integration.md).
 - **eigenvalues** (`<gtlu/eigs.hpp>`, `<gtlu/dense_eig.hpp>`):
   shift-invert Krylov–Schur (Stewart 2001) for `J x = λ E x` with a

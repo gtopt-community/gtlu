@@ -283,6 +283,42 @@ prints the per-unit instructions of a path (`calib:`) to check it.
 
 ## Performance against HFactor
 
+### Version 0.4.0
+
+Whole solves with the serial dual simplex of HiGHS-dse 1.16.1-dse.7, one
+binary with both backends, one thread, six values of `random_seed` per
+LP. Two changes of the gtlu backend that are not in dse.7 were in it:
+dense BTRAN results are listed in row order, and a Forrest-Tomlin file
+may be as long as `simplex_update_limit`. A seed changes the path of the
+simplex method, so one solve says little; the table has the geometric
+mean over the seeds of BasisLu's value over HFactor's, and the range of
+the cycles. All solves end optimal, with the same objective on both
+backends.
+
+| LP | cycles | range | iterations | cycles per iteration | seeds won |
+|---|---:|---:|---:|---:|---:|
+| SDDP phase | 0.92 | 0.87 to 0.95 | 1.00 | 0.92 | 6 of 6 |
+| hydrothermal 2y, stage 1 | 0.86 | 0.84 to 0.90 | 1.00 | 0.86 | 6 of 6 |
+| hydrothermal 2y, stage 52 | 0.86 | 0.79 to 0.92 | 1.00 | 0.86 | 6 of 6 |
+| unit commitment relaxation | 0.82 | 0.70 to 0.94 | 1.02 | 0.80 | 6 of 6 |
+| distribution expansion A | 0.79 | 0.25 to 1.12 | 1.00 | 0.79 | 3 of 6 |
+| distribution expansion B | 1.11 | 0.17 to 11.0 | 1.20 | 0.92 | 3 of 6 |
+| d2q06c (Netlib) | 1.02 | 0.96 to 1.13 | 0.98 | 1.04 | 2 of 6 |
+| pilot (Netlib) | 1.12 | 1.02 to 1.31 | 0.97 | 1.16 | 0 of 6 |
+
+There is no clear win on the two distribution LPs: some seeds take about
+three times the iterations with either backend, and those seeds decide
+the mean.  pilot is slower on every seed: its solves are nearly dense,
+and there the U solve and the row etas of BasisLu cost more than
+HFactor's.
+
+The linear algebra alone, replayed from recorded HiGHS runs (26 windows
+of seven kinds of power-system LPs, both sides on the same bases and
+right-hand sides, each with its own refactor clock): 0.61 of HFactor's
+cycles in geometric mean, 0.33 to 0.94 by window.
+
+### Version 0.2
+
 Instructions per simplex step (BTRAN e_p, FTRAN a_q, one extra
 FTRAN / BTRAN pair, the update, and the reinversions every 100 updates),
 counted with `perf_event_open` on the same stored path; HFactor is HiGHS
