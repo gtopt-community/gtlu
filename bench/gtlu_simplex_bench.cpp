@@ -1549,7 +1549,7 @@ int bench_main(int argc, char** argv)
     pb.steps.resize(ux(max_steps));
   }
   std::println(
-      "gtopt-lu {}  {}  m = {}  pool = {}  steps = {}  rhs = {}  "
+      "gtlu {}  {}  m = {}  pool = {}  steps = {}  rhs = {}  "
       "update_limit = {}  (path built in {:.2f} s)",
       gtlu::version(),
       pb.name,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""The curated literature corpus of gtopt-lu: families, matrices, sources.
+"""The curated literature corpus of gtlu: families, matrices, sources.
 
 Data only (no I/O).  `fetch_corpus.py` downloads what is listed here,
 `build_corpus.py` turns the downloads into the index of

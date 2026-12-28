@@ -206,7 +206,7 @@ TEST_CASE("gtlu: version")  // NOLINT
 {
   CHECK(version() == GTLU_VERSION);
   CHECK(backend_info(Backend::builtin).version
-        == std::string("gtopt-lu ") + GTLU_VERSION);
+        == std::string("gtlu ") + GTLU_VERSION);
 }
 
 }  // namespace gtlu::external_tests

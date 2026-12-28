@@ -16,7 +16,7 @@ if(NOT TARGET gtlu_bench_support)
     "${CMAKE_CURRENT_LIST_DIR}/structured.cpp")
   target_include_directories(gtlu_bench_support PUBLIC
     "${CMAKE_CURRENT_LIST_DIR}/..")
-  target_link_libraries(gtlu_bench_support PUBLIC gtopt-lu::gtlu)
+  target_link_libraries(gtlu_bench_support PUBLIC gtlu::gtlu)
   target_compile_features(gtlu_bench_support PUBLIC cxx_std_26)
   if(DEFINED GTLU_WARNING_FLAGS)
     target_compile_options(gtlu_bench_support PRIVATE ${GTLU_WARNING_FLAGS})

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Line and branch coverage of gtopt-lu (clang source-based, llvm-cov).
+# Line and branch coverage of gtlu (clang source-based, llvm-cov).
 #
 #   tools/coverage.sh [-B build-dir] [--no-gate] [-- extra cmake args]
 #
@@ -93,7 +93,7 @@ lines = totals["lines"]["percent"]
 branches = totals["branches"]["percent"]
 ok = lines >= float(min_lines) and branches >= float(min_branches)
 print(
-    f"gtopt-lu coverage: lines {lines:.2f} % (gate {min_lines}), "
+    f"gtlu coverage: lines {lines:.2f} % (gate {min_lines}), "
     f"branches {branches:.2f} % (gate {min_branches}): "
     + ("OK" if ok else "BELOW THE GATE")
 )

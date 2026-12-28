@@ -9,7 +9,7 @@
  * @copyright Copyright (c) 2024-2026 Marcelo Matus. Licensed under
  *            MIT OR Apache-2.0, see LICENSE-MIT and LICENSE-APACHE
  *
- * Method (written for gtopt-lu from the literature cited here, no code
+ * Method (written for gtlu from the literature cited here, no code
  * taken from any other solver):
  *
  * - Analysis on the quotient graph.  A matrix whose nonzeros come in

@@ -5,7 +5,7 @@
 # the optional test `sparse LU builtin: SuiteSparse power matrices`
 # (test/source/test_sparse_lu_builtin.cpp).
 #
-# Link, not embed: the matrices are never committed to gtopt-lu.  This script
+# Link, not embed: the matrices are never committed to gtlu.  This script
 # fetches them from https://sparse.tamu.edu (Matrix Market format), checks
 # a pinned SHA-256 per archive, extracts each archive into its own
 # directory and writes SOURCES.txt (URL, license, citation).
@@ -143,7 +143,7 @@ License: CC-BY 4.0
 Citation: T. A. Davis and Y. Hu, "The University of Florida Sparse Matrix
   Collection", ACM Transactions on Mathematical Software 38(1), 2011,
   1:1-1:25, https://doi.org/10.1145/2049662.2049663
-Fetched by gtopt-lu tools/get_lu_test_matrices.sh on $(date -u +%Y-%m-%d).
+Fetched by gtlu tools/get_lu_test_matrices.sh on $(date -u +%Y-%m-%d).
 Matrices: $(for e in "${matrices[@]}"; do printf '%s ' "${e%% *}"; done)
 EOF
 

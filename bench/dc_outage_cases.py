@@ -12,7 +12,7 @@ Per case, into OUT/<name>/:
 
 Sources:
 
-- a gtopt-lu network bundle dir (``--bundle``: ``*_stage001_Bbus_pu.mtx``
+- a gtlu network bundle dir (``--bundle``: ``*_stage001_Bbus_pu.mtx``
   + ``*_stage001_buses.json``): branches are the off-diagonal entries of
   Bbus, b = -Bbus_ij;
 - a MATPOWER case (``--matpower``): b = 1 / (x * tap) of the in-service

@@ -1,7 +1,7 @@
-gtopt-lu literature corpus, T0 bundle (test/data/literature)
+gtlu literature corpus, T0 bundle (test/data/literature)
 =============================================================
 
-The code of gtopt-lu is MIT OR Apache-2.0.  The data files in this
+The code of gtlu is MIT OR Apache-2.0.  The data files in this
 directory are NOT under that licence: they come from, or are derived
 from, the SuiteSparse Matrix Collection and are redistributed under its
 terms, the Creative Commons Attribution 4.0 International licence

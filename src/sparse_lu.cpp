@@ -1961,7 +1961,7 @@ const char* builtin_version() noexcept
 constexpr Symbolic::Ops k_builtin_ops {
     .abi = k_backend_abi,
     .backend = Backend::builtin,
-    .license = "MIT OR Apache-2.0 (gtopt-lu)",
+    .license = "MIT OR Apache-2.0 (gtlu)",
     .version = builtin_version,
     .analyze = builtin_analyze,
     .free_symbolic = builtin_free_symbolic,
@@ -2253,7 +2253,7 @@ std::string_view license_of(Backend b)
 {
   switch (b) {
     case Backend::builtin:
-      return "MIT OR Apache-2.0 (gtopt-lu)";
+      return "MIT OR Apache-2.0 (gtlu)";
     case Backend::klu:
       return "LGPL-2.1-or-later (SuiteSparse KLU/AMD/COLAMD/BTF)";
     case Backend::eigen:
@@ -2299,7 +2299,7 @@ struct Registry
     auto& builtin = entries.at(std::to_underlying(Backend::builtin));
     builtin.ops = detail::builtin_ops();
     builtin.info.available = true;
-    builtin.info.version = std::string("gtopt-lu ") + GTLU_VERSION;
+    builtin.info.version = std::string("gtlu ") + GTLU_VERSION;
     builtin.info.location = "compiled in";
     auto& eigen = entries.at(std::to_underlying(Backend::eigen));
     if (const auto* e = detail::eigen_ops(); e != nullptr) {
@@ -2309,7 +2309,7 @@ struct Registry
       eigen.info.location = "compiled in";
     } else {
       eigen.info.note =
-          "built without Eigen; reconfigure gtopt-lu with -DGTLU_EIGEN=ON";
+          "built without Eigen; reconfigure gtlu with -DGTLU_EIGEN=ON";
     }
   }
 

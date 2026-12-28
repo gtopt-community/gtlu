@@ -23,13 +23,13 @@ if(GTLU_BUILD_TESTS)
   if(GTLU_SVD_LAPACK_CHECK)
     find_package(LAPACK QUIET)
     if(LAPACK_FOUND)
-      message(STATUS "gtopt-lu: LAPACK cross-check of dense_svd (gtlu_svd_lapack_check)")
+      message(STATUS "gtlu: LAPACK cross-check of dense_svd (gtlu_svd_lapack_check)")
       add_executable(gtlu_svd_lapack_check
         "${PROJECT_SOURCE_DIR}/test/lapack/svd_lapack_check.cpp"
         ${GTLU_SVD_SUPPORT_SOURCES})
       target_include_directories(gtlu_svd_lapack_check PRIVATE
         "${PROJECT_SOURCE_DIR}/bench")
-      target_link_libraries(gtlu_svd_lapack_check PRIVATE gtopt-lu::gtlu)
+      target_link_libraries(gtlu_svd_lapack_check PRIVATE gtlu::gtlu)
       # MKL (FindLAPACK: mkl_intel_lp64;mkl_sequential;mkl_core): the
       # interface library needs the other two but does not list them as
       # DT_NEEDED, so a linker that drops unreferenced shared libraries
@@ -39,7 +39,7 @@ if(GTLU_BUILD_TESTS)
       # library NEEDED.
       if(LAPACK_LIBRARIES MATCHES "mkl_" AND NOT APPLE
          AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        message(STATUS "gtopt-lu: LAPACK is MKL, linked --no-as-needed")
+        message(STATUS "gtlu: LAPACK is MKL, linked --no-as-needed")
         target_link_libraries(gtlu_svd_lapack_check PRIVATE
           "-Wl,--no-as-needed" ${LAPACK_LIBRARIES} "-Wl,--as-needed")
       else()
@@ -48,7 +48,7 @@ if(GTLU_BUILD_TESTS)
       target_compile_options(gtlu_svd_lapack_check PRIVATE ${GTLU_WARNING_FLAGS})
       add_test(NAME gtlu_svd_lapack_check COMMAND gtlu_svd_lapack_check)
     else()
-      message(STATUS "gtopt-lu: no LAPACK, dense_svd cross-check not built")
+      message(STATUS "gtlu: no LAPACK, dense_svd cross-check not built")
     endif()
   endif()
 endif()
@@ -71,6 +71,6 @@ if(GTLU_BUILD_BENCH)
   target_include_directories(gtlu_svd_ref PRIVATE "${PROJECT_SOURCE_DIR}/bench")
   target_include_directories(gtlu_svd_ref SYSTEM PRIVATE
     "${nlohmann_json_SOURCE_DIR}/include")
-  target_link_libraries(gtlu_svd_ref PRIVATE gtopt-lu::gtlu)
+  target_link_libraries(gtlu_svd_ref PRIVATE gtlu::gtlu)
   target_compile_options(gtlu_svd_ref PRIVATE ${GTLU_WARNING_FLAGS})
 endif()

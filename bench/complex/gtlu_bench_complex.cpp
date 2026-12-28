@@ -25,7 +25,7 @@
  * the PASS / WARN / FAIL class (c·eps floor, c = 1e3).  A sequence is
  * refactored in order (a failed refactor re-factors): its total time.
  *
- * Built against a gtopt-lu without <gtlu/sparse_lu_complex.hpp> (an
+ * Built against a gtlu without <gtlu/sparse_lu_complex.hpp> (an
  * older tree: the A/B baseline of the real path) it runs the real
  * matrices only.
  */
@@ -626,7 +626,7 @@ int main(int argc, char** argv)  // NOLINT(bugprone-exception-escape)
     const fs::path base = fs::path(index).parent_path();
     std::vector<std::string> skipped;
     nlohmann::json results = nlohmann::json::array();
-    std::println("# gtlu_bench_complex: gtopt-lu {}, complex {}, counter {}",
+    std::println("# gtlu_bench_complex: gtlu {}, complex {}, counter {}",
                  gtlu::version(),
                  GTLU_BENCH_HAS_COMPLEX ? "yes" : "no",
                  counter().ok() ? "instructions" : "off");

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# bench_run.sh: A/B benchmark of two gtopt-lu revisions (docs/benchmarks.md).
+# bench_run.sh: A/B benchmark of two gtlu revisions (docs/benchmarks.md).
 #
 #   tools/bench_run.sh [--base REF] [--cand REF|WORKTREE] [--suite T0|T1|T2]
 #                      [--rounds N] [--reps N] [--cpu LIST] [--backend LIST]

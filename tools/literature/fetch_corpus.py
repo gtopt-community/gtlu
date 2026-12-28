@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Download the literature corpus of gtopt-lu (link, not embed).
+"""Download the literature corpus of gtlu (link, not embed).
 
     python3 -I tools/literature/fetch_corpus.py [--tier T1] [--dest DIR]
         [--only lp|matrices|mip|mittelmann] [--print-manifest]
@@ -39,7 +39,7 @@ sys.path.insert(0, str(HERE))
 import catalog
 
 TIERS = {"T0": 0, "T1": 1, "T2": 2}
-USER_AGENT = "gtopt-lu-corpus-fetch/1"
+USER_AGENT = "gtlu-corpus-fetch/1"
 
 
 def manifest_path() -> Path:
@@ -153,13 +153,13 @@ def write_sources(cache: Path, source: str, done: list[dict]) -> None:
         f"URL: {s['url']}",
         f"Licence / terms: {s['licence']}",
         f"Cite: {s['cite']}",
-        "Fetched by gtopt-lu tools/literature/fetch_corpus.py",
+        "Fetched by gtlu tools/literature/fetch_corpus.py",
         "",
         "archive  url  sha256",
     ]
     lines += [f"{d['archive']}  {d['url']}  {d['sha256']}" for d in done]
     # keep what other tools wrote into the same SOURCES.txt
-    marker = "# --- gtopt-lu literature corpus ---"
+    marker = "# --- gtlu literature corpus ---"
     path = cache / "SOURCES.txt"
     head = ""
     if path.exists():

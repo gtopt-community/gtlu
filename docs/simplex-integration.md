@@ -212,7 +212,7 @@ needs to cover the following:
 
 ### Crash and basis repair: reuse the rectangular LU
 
-gtopt-lu has a rectangular LU:
+gtlu has a rectangular LU:
 `analyze_rect_lu` + `RectLuNumeric` (`<gtlu/rect_lu.hpp>`).  It has a
 priority column order, `basis_columns()` (r independent columns),
 `null_space()` and threshold row pivoting.  On [A | I] from real gtopt
@@ -241,7 +241,7 @@ bases only.
 ## Adapter shape (both forks)
 
 ```cpp
-// in the fork, behind its option; links gtopt-lu::gtlu
+// in the fork, behind its option; links gtlu::gtlu
 class GtluFactor {
  public:
   void setup(const CscView& a, int* basic_index);   // borrow A, basics

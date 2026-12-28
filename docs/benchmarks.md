@@ -1,6 +1,6 @@
 # Benchmarks: speed and stability
 
-`gtlu_bench` measures gtopt-lu on a suite of matrices.  It answers one
+`gtlu_bench` measures gtlu on a suite of matrices.  It answers one
 question: is a change to gtlu an improvement?  The numbers have to be
 reproducible and robust to noise.  The definitions, scripts and
 matrix index are public.  The results stay private: they are never

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Build the public export tree of gtopt-lu from a commit of this
+# Build the public export tree of gtlu from a commit of this
 # repository: every tracked file of COMMIT except the git glob pathspecs
 # of tools/public_exclude.txt (read from the same COMMIT, so an export is
 # reproducible from the commit alone).

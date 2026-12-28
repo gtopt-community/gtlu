@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# tools/run_tidy.sh -- clang-tidy over gtopt-lu's .cpp files (tests and
+# tools/run_tidy.sh -- clang-tidy over gtlu's .cpp files (tests and
 # bench included), warnings as errors, with the ctcache result cache.
 # A slim port of gtopt's tools/run_tidy.sh.
 #

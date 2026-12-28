@@ -3,16 +3,16 @@
 # gtlu_bench_complex: real and complex matrices of a suite index, the
 # complex LU against the real 2n x 2n form (README, "Complex cases").
 # Two ways in:
-#  - from the gtopt-lu tree: -DGTLU_BUILD_BENCH=ON;
+#  - from the gtlu tree: -DGTLU_BUILD_BENCH=ON;
 #  - standalone, for an A/B of the real path: this directory is the
-#    project and GTLU_SOURCE_DIR the gtopt-lu tree under test (a tree
+#    project and GTLU_SOURCE_DIR the gtlu tree under test (a tree
 #    without the complex LU builds the real-only bench).
 if(NOT TARGET gtlu)
   cmake_minimum_required(VERSION 3.25)
   project(gtlu_bench_complex_harness LANGUAGES CXX)
-  set(GTLU_SOURCE_DIR "" CACHE PATH "the gtopt-lu tree to benchmark")
+  set(GTLU_SOURCE_DIR "" CACHE PATH "the gtlu tree to benchmark")
   if(NOT EXISTS "${GTLU_SOURCE_DIR}/CMakeLists.txt")
-    message(FATAL_ERROR "set GTLU_SOURCE_DIR to a gtopt-lu source tree")
+    message(FATAL_ERROR "set GTLU_SOURCE_DIR to a gtlu source tree")
   endif()
   if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -42,7 +42,7 @@ add_executable(gtlu_bench_complex
   "${CMAKE_CURRENT_LIST_DIR}/gtlu_bench_complex.cpp")
 target_include_directories(gtlu_bench_complex SYSTEM PRIVATE
   "${nlohmann_json_SOURCE_DIR}/include")
-target_link_libraries(gtlu_bench_complex PRIVATE gtopt-lu::gtlu)
+target_link_libraries(gtlu_bench_complex PRIVATE gtlu::gtlu)
 target_compile_features(gtlu_bench_complex PRIVATE cxx_std_26)
 target_compile_options(gtlu_bench_complex PRIVATE ${GTLU_BENCH_COMPLEX_WARNINGS})
 
@@ -54,7 +54,7 @@ if(EXISTS "${_gtlu_src}/include/gtlu/sparse_lu_complex.hpp")
     "${CMAKE_CURRENT_LIST_DIR}/gtlu_grid_complex.cpp")
   target_include_directories(gtlu_grid_complex SYSTEM PRIVATE
     "${nlohmann_json_SOURCE_DIR}/include")
-  target_link_libraries(gtlu_grid_complex PRIVATE gtopt-lu::gtlu)
+  target_link_libraries(gtlu_grid_complex PRIVATE gtlu::gtlu)
   target_compile_features(gtlu_grid_complex PRIVATE cxx_std_26)
   target_compile_options(gtlu_grid_complex PRIVATE
     ${GTLU_BENCH_COMPLEX_WARNINGS})

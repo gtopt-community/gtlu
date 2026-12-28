@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Build lu_replay for a gtopt-lu tree and replay a set of recordings.
+"""Build lu_replay for a gtlu tree and replay a set of recordings.
 
     run_replay.py --cases DIR --highs-src DIR --highs-build DIR \
         --gtlu TREE --build DIR --out DIR [--filter S] [--reps N]

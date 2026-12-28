@@ -17,13 +17,13 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_FLAGS_RELEASE="-O3 -g -fno-omit-frame-pointer -DNDEBUG" \
   -DGTLU_BENCH_COMPARE=ON -Dhighs_DIR=$HOME/opt/highs-1.16.1-dse.3/lib/cmake/highs
 cmake --build build --target gtlu_compare
-# or standalone, against another gtopt-lu tree (a branch under test):
-cmake -S bench/compare -B build-cmp -DGTLU_SOURCE_DIR=/path/to/gtopt-lu ...
+# or standalone, against another gtlu tree (a branch under test):
+cmake -S bench/compare -B build-cmp -DGTLU_SOURCE_DIR=/path/to/gtlu ...
 ```
 
 ## Licence boundary
 
-- gtopt-lu is `MIT OR Apache-2.0`.  The library (`gtopt-lu::gtlu`)
+- gtlu is `MIT OR Apache-2.0`.  The library (`gtlu::gtlu`)
   never links, includes or loads any of the libraries below; only the
   `gtlu_compare` executable of this directory does, and only when
   configured with `-DGTLU_BENCH_COMPARE=ON` (default OFF).
@@ -41,10 +41,10 @@ cmake -S bench/compare -B build-cmp -DGTLU_SOURCE_DIR=/path/to/gtopt-lu ...
 
 | adapter | library | licence | used as |
 |---|---|---|---|
-| `gtlu`, `gtlu_static` | gtopt-lu builtin LU | MIT OR Apache-2.0 | threshold pivoting (btf_md); static order + fallback |
-| `gtlu_amd` | gtopt-lu builtin LU (trees with `Ordering::btf_amd`) | MIT OR Apache-2.0 | threshold pivoting, AMD inside the BTF blocks |
-| `gtlu_chol`, `gtlu_ldlt` | gtopt-lu `gtlu::chol` (when the tree has it) | MIT OR Apache-2.0 | L Lᵀ, L D Lᵀ |
-| `gtlu_basislu`, `gtlu_refactor` | gtopt-lu `BasisLu` (when present); builtin LU per basis | MIT OR Apache-2.0 | simplex paths |
+| `gtlu`, `gtlu_static` | gtlu builtin LU | MIT OR Apache-2.0 | threshold pivoting (btf_md); static order + fallback |
+| `gtlu_amd` | gtlu builtin LU (trees with `Ordering::btf_amd`) | MIT OR Apache-2.0 | threshold pivoting, AMD inside the BTF blocks |
+| `gtlu_chol`, `gtlu_ldlt` | gtlu `gtlu::chol` (when the tree has it) | MIT OR Apache-2.0 | L Lᵀ, L D Lᵀ |
+| `gtlu_basislu`, `gtlu_refactor` | gtlu `BasisLu` (when present); builtin LU per basis | MIT OR Apache-2.0 | simplex paths |
 | `klu`, `umfpack`, `cholmod` | SuiteSparse | LGPL-2.1+, GPL-2.0+ | general LU, SPD Cholesky |
 | `superlu` | SuperLU (serial) | BSD-3-Clause | general LU |
 | `eigen`, `eigen_natural` | Eigen SparseLU | MPL-2.0 | general LU |
@@ -59,7 +59,7 @@ cmake -S bench/compare -B build-cmp -DGTLU_SOURCE_DIR=/path/to/gtopt-lu ...
 
 ## Method
 
-Follows the benchmark specification of gtopt-lu (Release `-O3 -g
+Follows the benchmark specification of gtlu (Release `-O3 -g
 -fno-omit-frame-pointer`, asserts off; one core per process with
 `taskset`; instructions first, wall time second; medians and IQR).
 

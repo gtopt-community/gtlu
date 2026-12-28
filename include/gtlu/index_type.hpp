@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * @file      index_type.hpp
- * @brief     The one integer index type of gtopt-lu (`gtlu::Index`)
+ * @brief     The one integer index type of gtlu (`gtlu::Index`)
  * @date      Thu Dec  3 2026
  * @author    marcelo
  * @copyright Copyright (c) 2024-2026 Marcelo Matus. Licensed under

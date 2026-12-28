@@ -2,7 +2,7 @@
 #
 # lu_replay: recorded simplex linear algebra through HiGHS's HFactor and
 # gtlu::BasisLu.  Standalone project, Release -O3 -g:
-#   cmake -S bench/hfactor -B build -DGTLU_SOURCE_DIR=<gtopt-lu tree> \
+#   cmake -S bench/hfactor -B build -DGTLU_SOURCE_DIR=<gtlu tree> \
 #     -DHIGHS_SOURCE_DIR=<HiGHS tree> -DHIGHS_BUILD_DIR=<its static build>
 cmake_minimum_required(VERSION 3.25)
 project(gtlu_lu_replay LANGUAGES C CXX)
@@ -10,7 +10,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 set(GTLU_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../.." CACHE PATH
-  "the gtopt-lu tree to measure")
+  "the gtlu tree to measure")
 set(HIGHS_SOURCE_DIR "" CACHE PATH "HiGHS source tree")
 set(HIGHS_BUILD_DIR "" CACHE PATH "HiGHS static Release build (lib/libhighs.a)")
 foreach(d HIGHS_SOURCE_DIR HIGHS_BUILD_DIR)

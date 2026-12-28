@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # gtlu_bench (docs/benchmarks.md).  Two ways in:
-#  - from the gtopt-lu tree: -DGTLU_BUILD_BENCH=ON (or GTLU_PROFILE);
+#  - from the gtlu tree: -DGTLU_BUILD_BENCH=ON (or GTLU_PROFILE);
 #  - standalone, the A/B harness of tools/bench_run.sh: this directory is
-#    the project and GTLU_SOURCE_DIR the gtopt-lu tree under test, so one
+#    the project and GTLU_SOURCE_DIR the gtlu tree under test, so one
 #    harness measures every revision (Release -O3 -g, frame pointers).
 if(NOT TARGET gtlu)
   cmake_minimum_required(VERSION 3.25)
   project(gtlu_bench_harness LANGUAGES CXX)
-  set(GTLU_SOURCE_DIR "" CACHE PATH "the gtopt-lu tree to benchmark")
+  set(GTLU_SOURCE_DIR "" CACHE PATH "the gtlu tree to benchmark")
   if(NOT EXISTS "${GTLU_SOURCE_DIR}/CMakeLists.txt")
-    message(FATAL_ERROR "set GTLU_SOURCE_DIR to a gtopt-lu source tree")
+    message(FATAL_ERROR "set GTLU_SOURCE_DIR to a gtlu source tree")
   endif()
   if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -55,7 +55,7 @@ target_compile_features(gtlu_bench PRIVATE cxx_std_26)
 target_compile_options(gtlu_bench PRIVATE ${GTLU_BENCH_WARNING_FLAGS})
 target_compile_definitions(gtlu_bench PRIVATE
   "GTLU_BENCH_SOURCE_DIR=\"${CMAKE_CURRENT_LIST_DIR}\"")
-# gtlu_bench --real: the bundle extracted by the gtopt-lu tree at
+# gtlu_bench --real: the bundle extracted by the gtlu tree at
 # configure time (GTLU_REAL_DATA_DIR; the standalone harness passes
 # --real DIR)
 if(DEFINED GTLU_REAL_DATA_DIR)

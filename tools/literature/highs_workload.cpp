@@ -18,7 +18,7 @@
  * run summary (summary.txt) and, for pdlp_crossover, crossover_basis.txt
  * (the basic indices after crossover, columns then rows as n + i).
  *
- * Reference tool only: links HiGHS, never gtopt-lu.
+ * Reference tool only: links HiGHS, never gtlu.
  */
 
 #include <cmath>

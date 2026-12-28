@@ -8,7 +8,7 @@
  * @copyright Copyright (c) 2024-2026 Marcelo Matus. Licensed under
  *            MIT OR Apache-2.0, see LICENSE-MIT and LICENSE-APACHE
  *
- * Written for gtopt-lu from the cited papers and textbooks; no code is
+ * Written for gtlu from the cited papers and textbooks; no code is
  * taken from another solver.
  */
 

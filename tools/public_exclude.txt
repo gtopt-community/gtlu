@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# What the public repository (github.com/gtopt-community/gtopt-lu) does
+# What the public repository (github.com/gtopt-community/gtlu) does
 # NOT get from this one: tools/export_public.sh exports every tracked file
 # except these.  One git glob pathspec per line ('**' crosses
 # directories); blank lines and '#' comments are ignored.

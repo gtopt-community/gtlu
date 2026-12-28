@@ -1,9 +1,29 @@
 # Changelog
 
-All notable changes to gtopt-lu are documented here.  The project
+All notable changes to gtlu are documented here.  The project
 follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.5.0] - 2026-12-28
+
+### Changed
+
+- **The library is called gtlu, Generation and Transmission LU; up to
+  0.4.0 it was gtopt-lu.**  It is optimised for the matrices of electric
+  generation and transmission models, and not limited to them.  The code
+  keeps its names: namespace `gtlu`, headers `<gtlu/...>`, `libgtlu`,
+  options `GTLU_*`.  What a user has to change:
+  - `find_package(gtopt-lu)` is `find_package(gtlu)`, and the target
+    `gtopt-lu::gtlu` is `gtlu::gtlu`;
+  - the repository is <https://github.com/gtopt-community/gtlu> (GitHub
+    redirects the old address);
+  - the version and licence texts of the builtin backend say `gtlu`.
+- No change in the numerical code: same results as 0.4.0.
+
+### Added
+
+- GitHub Actions build and run the tests of every push and pull request.
 
 ## [0.4.0] - 2026-12-23
 

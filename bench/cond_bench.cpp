@@ -604,7 +604,7 @@ int cond_bench_main(int argc, char** argv)
     };
     items.push_back(std::move(it));
   }
-  std::println("gtopt-lu {} condition estimators, tier {}, {} matrices",
+  std::println("gtlu {} condition estimators, tier {}, {} matrices",
                gtlu::version(),
                st.tier,
                items.size());

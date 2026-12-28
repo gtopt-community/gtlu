@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * @file      gtlu_bench.cpp
- * @brief     gtopt-lu benchmark: speed and stability on a matrix suite
+ * @brief     gtlu benchmark: speed and stability on a matrix suite
  *            (docs/benchmarks.md), plus a profiling loop
  *
  *   gtlu_bench [K [REPS [THREADS]]]     the grid table (the original form)
@@ -677,7 +677,7 @@ int bench_main(int argc, char** argv)
   if (a.json_out || !a.suite.empty() || a.require_pass) {
     return suite_main(a, matrices, skipped);
   }
-  std::println("gtopt-lu {}", gtlu::version());
+  std::println("gtlu {}", gtlu::version());
   const int threads = a.threads.empty() ? 1 : std::max(1, a.threads.front());
   for (const auto& m : matrices) {
     table(m, a.reps > 0 ? a.reps : 20, threads, a.config);
@@ -839,7 +839,7 @@ int real_main(int argc, char** argv)
     return 1;
   }
   std::println(
-      "gtopt-lu {}  real cases: {}  reps = {}", gtlu::version(), dir, reps);
+      "gtlu {}  real cases: {}  reps = {}", gtlu::version(), dir, reps);
   std::println(
       "{:<44} {:>6} {:>8} {:<6} {:<14} {:>8} {:>8} {:>8} {:>8} "
       "{:>8} {:>9}",

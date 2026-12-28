@@ -191,14 +191,14 @@ def main() -> int:
     write(
         DATA / "index.json",
         t0,
-        "gtopt-lu literature corpus, T0 (bundled): SuiteSparse Matrix "
+        "gtlu literature corpus, T0 (bundled): SuiteSparse Matrix "
         "Collection matrices and HiGHS workloads on SuiteSparse LPnetlib "
         "LPs, CC-BY 4.0 (NOTICE).  Paths relative to this file.",
     )
     write(
         DATA / "index_fetch.json",
         ext,
-        "gtopt-lu literature corpus, T1 + T2 (fetch-only): "
+        "gtlu literature corpus, T1 + T2 (fetch-only): "
         "GTLU_LITERATURE_DIR = the fetch dir of "
         "tools/literature/fetch_corpus.py, GTLU_WORKLOAD_DIR = the output "
         "of tools/literature/gen_workloads.sh.",

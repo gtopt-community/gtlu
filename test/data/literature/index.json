@@ -1,6 +1,6 @@
 {
  "version": 1,
- "description": "gtopt-lu literature corpus, T0 (bundled): SuiteSparse Matrix Collection matrices and HiGHS workloads on SuiteSparse LPnetlib LPs, CC-BY 4.0 (NOTICE).  Paths relative to this file.",
+ "description": "gtlu literature corpus, T0 (bundled): SuiteSparse Matrix Collection matrices and HiGHS workloads on SuiteSparse LPnetlib LPs, CC-BY 4.0 (NOTICE).  Paths relative to this file.",
  "matrices": [
   {
    "name": "ss/Rajat/rajat11",

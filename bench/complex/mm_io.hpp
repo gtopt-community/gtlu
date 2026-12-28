@@ -244,7 +244,7 @@ inline bool parse(std::string_view s, T& out)
   const bool sym = m.rows == m.cols && is_symmetric(m);
   out << "%%MatrixMarket matrix coordinate " << (complex ? "complex" : "real")
       << ' ' << (sym ? "symmetric" : "general") << '\n';
-  out << "% written by gtopt-lu (bench/complex/mm_io.hpp)\n";
+  out << "% written by gtlu (bench/complex/mm_io.hpp)\n";
   std::size_t count = 0;
   for (const auto& e : m.entries) {
     count += (!sym || e.row >= e.col) ? 1 : 0;

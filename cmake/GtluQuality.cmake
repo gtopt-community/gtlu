@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Quality tooling of gtopt-lu: sanitizers, coverage, profiling builds.
+# Quality tooling of gtlu: sanitizers, coverage, profiling builds.
 # Included from the top-level CMakeLists.txt before any target, so the
 # flags reach the library, the tests and the benchmark alike.
 #
@@ -42,7 +42,7 @@ if(GTLU_SANITIZER)
   endif()
   add_compile_options(${_gtlu_san_flags})
   add_link_options("-fsanitize=${GTLU_SANITIZER}")
-  message(STATUS "gtopt-lu: sanitizer ${GTLU_SANITIZER}")
+  message(STATUS "gtlu: sanitizer ${GTLU_SANITIZER}")
 endif()
 
 # ---- coverage (clang source-based) ----
@@ -54,7 +54,7 @@ if(GTLU_COVERAGE)
   endif()
   add_compile_options(-fprofile-instr-generate -fcoverage-mapping)
   add_link_options(-fprofile-instr-generate)
-  message(STATUS "gtopt-lu: coverage (llvm-cov), see tools/coverage.sh")
+  message(STATUS "gtlu: coverage (llvm-cov), see tools/coverage.sh")
 endif()
 
 # ---- profiling ----
@@ -64,7 +64,7 @@ if(GTLU_PROFILE)
       "GTLU_PROFILE does not combine with GTLU_SANITIZER / GTLU_COVERAGE")
   endif()
   if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
-    message(STATUS "gtopt-lu: GTLU_PROFILE sets CMAKE_BUILD_TYPE=Release")
+    message(STATUS "gtlu: GTLU_PROFILE sets CMAKE_BUILD_TYPE=Release")
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
   endif()
   # Release brings -O3 -DNDEBUG; add symbols and frame pointers so
@@ -72,6 +72,6 @@ if(GTLU_PROFILE)
   add_compile_options(-O3 -g -fno-omit-frame-pointer
     "$<$<CXX_COMPILER_ID:GNU,Clang>:-mno-omit-leaf-frame-pointer>")
   add_compile_definitions(NDEBUG)
-  set(GTLU_BUILD_BENCH ON CACHE BOOL "Build the gtopt-lu benchmark" FORCE)
-  message(STATUS "gtopt-lu: profiling build (-O3 -g, frame pointers)")
+  set(GTLU_BUILD_BENCH ON CACHE BOOL "Build the gtlu benchmark" FORCE)
+  message(STATUS "gtlu: profiling build (-O3 -g, frame pointers)")
 endif()

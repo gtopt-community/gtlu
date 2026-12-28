@@ -1,12 +1,23 @@
-# gtopt-lu
+# gtlu
 
-A sparse LU factorisation library for square, non-symmetric systems
-`A x = b` in C++26, with sparse symmetric factorisations (Cholesky
-L L^T and L D L^T, `gtlu::chol`) alongside: analyse a sparsity pattern once, factor and refactor
-its values many times, solve with `A` or `A^T`.  It is the numerical core
-of the sparse linear algebra of [gtopt](https://github.com/gtopt-community/gtopt)
-(AC power flow Newton Jacobians, PTDF / LODF, LP basis matrices) and is
-meant for any code that refactors the same pattern repeatedly.
+**G**eneration and **T**ransmission **LU**: a sparse linear algebra library
+in C++26, optimised for the matrices of electric power generation and
+transmission models.  Those are the AC power flow Jacobians, the network
+matrices behind PTDF / LODF, the simplex bases of dispatch and expansion
+LPs, and the linearised equations of dynamic studies.  That is where the
+name comes from.  It is not limited to these problems: it solves any
+square, non-symmetric system `A x = b`, and pays off wherever the same
+sparsity pattern is factored again and again.
+
+Analyse a pattern once, factor and refactor its values many times, solve
+with `A` or `A^T`.  Symmetric factorisations (Cholesky L L^T and L D L^T,
+`gtlu::chol`) come alongside.
+
+It has no dependency on the programs that use it, among them
+[gtopt](https://github.com/gtopt-community/gtopt),
+[HiGHS-dse](https://github.com/gtopt-community/HiGHS-dse) and
+[cuOpt-plx](https://github.com/gtopt-community/cuOpt-plx).  Up to 0.4.0 its
+name was gtopt-lu.
 
 - **builtin LU** (always there): static-order up-looking factorisation
   with a row-scale-invariant relative pivot test; threshold partial
@@ -121,7 +132,7 @@ Requires CMake >= 3.25 and a C++26 compiler (GCC 15, Clang 22).
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
-cmake --install build --prefix ~/opt/gtopt-lu
+cmake --install build --prefix ~/opt/gtlu
 ```
 
 | Option | Default | Effect |
@@ -138,8 +149,8 @@ cmake --install build --prefix ~/opt/gtopt-lu
 ## Use
 
 ```cmake
-find_package(gtopt-lu REQUIRED)       # or CPMAddPackage / add_subdirectory
-target_link_libraries(app PRIVATE gtopt-lu::gtlu)
+find_package(gtlu REQUIRED)       # or CPMAddPackage / add_subdirectory
+target_link_libraries(app PRIVATE gtlu::gtlu)
 ```
 
 ```cpp
@@ -776,7 +787,7 @@ the real 2n form (same metrics and tiers as the real bench: medians,
 instruction counts, fill, memory, backward / forward errors, condest,
 growth, sequences of refactors).  Built standalone
 (`cmake -S bench/complex -DGTLU_SOURCE_DIR=<tree>`) it benchmarks any
-gtopt-lu tree, which is how the real path is A/B-compared between two
+gtlu tree, which is how the real path is A/B-compared between two
 revisions.
 
 ## Rectangular systems
@@ -899,6 +910,6 @@ Licensed under either of
 at your option.  SPDX: `MIT OR Apache-2.0`.
 
 Unless you explicitly state otherwise, any contribution intentionally
-submitted for inclusion in gtopt-lu by you, as defined in the
+submitted for inclusion in gtlu by you, as defined in the
 Apache-2.0 license, shall be dual licensed as above, without any
 additional terms or conditions.

@@ -21,7 +21,7 @@
  *   and T threads; accuracy against the refactor and the backward
  *   errors of both on the formed B'.
  *
- * Rules (the gtopt-lu bench spec): Release -O3 -g, asserts off, run
+ * Rules (the gtlu bench spec): Release -O3 -g, asserts off, run
  * pinned (taskset) for the single-thread numbers; 2 warm-ups, then N
  * repetitions interleaved (A B A B ...); median and IQR; the user-space
  * instruction count (perf_event_open) is the primary metric, wall time

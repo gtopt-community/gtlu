@@ -479,7 +479,7 @@ private:
 
 void register_gtlu(std::vector<SolverEntry>& s, std::vector<BasisEntry>& b)
 {
-  const std::string lib = "gtopt-lu " + std::string(gtlu::version());
+  const std::string lib = "gtlu " + std::string(gtlu::version());
   s.push_back({.name = "gtlu",
                .library = lib + " builtin, threshold pivoting",
                .licence = "MIT OR Apache-2.0",

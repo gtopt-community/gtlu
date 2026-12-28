@@ -3,19 +3,19 @@
 # gtlu_compare: gtlu against other sparse factorisations (opt-in, local
 # measuring tool; see README.md for the licence boundary).
 #
-# Inside gtopt-lu:  cmake -S . -B build -DGTLU_BENCH_COMPARE=ON
-# Standalone, against any gtopt-lu tree (another branch):
-#   cmake -S bench/compare -B build-cmp -DGTLU_SOURCE_DIR=/path/to/gtopt-lu
+# Inside gtlu:  cmake -S . -B build -DGTLU_BENCH_COMPARE=ON
+# Standalone, against any gtlu tree (another branch):
+#   cmake -S bench/compare -B build-cmp -DGTLU_SOURCE_DIR=/path/to/gtlu
 #
 # Every external library is optional: found -> its adapter is compiled
 # and linked into gtlu_compare only; missing -> skipped with a message.
 # The gtlu library itself never links any of them.
 cmake_minimum_required(VERSION 3.25)
 
-if(NOT TARGET gtopt-lu::gtlu)
+if(NOT TARGET gtlu::gtlu)
   project(gtlu-compare LANGUAGES C CXX)
   set(GTLU_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.."
-    CACHE PATH "The gtopt-lu source tree to compare")
+    CACHE PATH "The gtlu source tree to compare")
   set(GTLU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(GTLU_INSTALL OFF CACHE BOOL "" FORCE)
   set(GTLU_BENCH_COMPARE OFF CACHE BOOL "" FORCE)
@@ -30,7 +30,7 @@ find_package(PkgConfig QUIET)
 set(cmp_sources
   gtlu_compare.cpp cmp_common.cpp registry.cpp adapter_gtlu.cpp)
 set(cmp_defs "")
-set(cmp_libs gtopt-lu::gtlu nlohmann_json::nlohmann_json)
+set(cmp_libs gtlu::gtlu nlohmann_json::nlohmann_json)
 set(cmp_incs "")
 set(cmp_found "gtlu")
 set(cmp_missing "")

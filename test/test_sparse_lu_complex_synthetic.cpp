@@ -11,7 +11,7 @@
  *
  * HPD: the LU without pivoting is stable on a Hermitian positive definite
  * matrix (growth 1, real positive pivots); a complex Cholesky (LDLᴴ)
- * would halve the work and the storage: an open item of gtopt-lu.
+ * would halve the work and the storage: an open item of gtlu.
  *
  * Noise: Ã = A ∘ (1 + ε_A δ), b̃ = b ∘ (1 + ε_b δ'), |δ_ij| <= 1 complex.
  * Oettli–Prager: the solution x̃ of the perturbed system has a backward

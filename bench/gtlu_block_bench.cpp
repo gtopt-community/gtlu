@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * @file      gtlu_block_bench.cpp
- * @brief     Block vs scalar benchmark of gtopt-lu: the block path of the
+ * @brief     Block vs scalar benchmark of gtlu: the block path of the
  *            builtin LU and the block-tridiagonal solvers against the
  *            scalar threshold LU, speed + memory + stability
  *
@@ -594,7 +594,7 @@ int bench_main(int argc, char** argv)
   for (const auto& ix : indexes) {
     load_index(ix, max_tier, all);
   }
-  std::println("gtopt-lu {} block bench  suite {}  reps {}  threads {}",
+  std::println("gtlu {} block bench  suite {}  reps {}  threads {}",
                gtlu::version(),
                suite,
                reps,

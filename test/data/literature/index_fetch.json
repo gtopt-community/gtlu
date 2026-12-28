@@ -1,6 +1,6 @@
 {
  "version": 1,
- "description": "gtopt-lu literature corpus, T1 + T2 (fetch-only): GTLU_LITERATURE_DIR = the fetch dir of tools/literature/fetch_corpus.py, GTLU_WORKLOAD_DIR = the output of tools/literature/gen_workloads.sh.",
+ "description": "gtlu literature corpus, T1 + T2 (fetch-only): GTLU_LITERATURE_DIR = the fetch dir of tools/literature/fetch_corpus.py, GTLU_WORKLOAD_DIR = the output of tools/literature/gen_workloads.sh.",
  "matrices": [
   {
    "name": "ss/Hamm/add20",

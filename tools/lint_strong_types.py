@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Strict-index and cast hygiene of gtopt-lu (a port of gtopt's
+"""Strict-index and cast hygiene of gtlu (a port of gtopt's
 ``tools/lint_strong_types.py``, rules adapted to gtlu's own types).
 
 gtlu's strict index types (``<gtlu/strict_index.hpp>``,
