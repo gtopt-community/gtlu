@@ -19,6 +19,9 @@ follows [Semantic Versioning](https://semver.org/).
   - the repository is <https://github.com/gtopt-community/gtlu> (GitHub
     redirects the old address);
   - the version and licence texts of the builtin backend say `gtlu`.
+- The licence stays MIT OR Apache-2.0, separate from gtopt's, so that
+  other projects can include the library, as the solver forks HiGHS-dse
+  and cuOpt-plx do.
 - No change in the numerical code: same results as 0.4.0.
 
 ### Added

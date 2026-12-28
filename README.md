@@ -13,11 +13,13 @@ Analyse a pattern once, factor and refactor its values many times, solve
 with `A` or `A^T`.  Symmetric factorisations (Cholesky L L^T and L D L^T,
 `gtlu::chol`) come alongside.
 
-It has no dependency on the programs that use it, among them
-[gtopt](https://github.com/gtopt-community/gtopt),
-[HiGHS-dse](https://github.com/gtopt-community/HiGHS-dse) and
-[cuOpt-plx](https://github.com/gtopt-community/cuOpt-plx).  Up to 0.4.0 its
-name was gtopt-lu.
+**Its licence is separate from gtopt's.**  gtopt is AGPL-3.0-or-later (or
+commercial); gtlu is **MIT OR Apache-2.0**, at your choice, so that other
+projects can include it.  The solver forks
+[HiGHS-dse](https://github.com/gtopt-community/HiGHS-dse) (MIT) and
+[cuOpt-plx](https://github.com/gtopt-community/cuOpt-plx) (Apache-2.0) do, and
+so does [gtopt](https://github.com/gtopt-community/gtopt).  gtlu does not
+depend on any of them.  Up to 0.4.0 its name was gtopt-lu.
 
 - **builtin LU** (always there): static-order up-looking factorisation
   with a row-scale-invariant relative pivot test; threshold partial
