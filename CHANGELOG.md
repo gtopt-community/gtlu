@@ -5,6 +5,19 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `gtlu::qd` (`<gtlu/quasi_definite.hpp>`): a supernodal L D L^T for the
+  Newton systems of interior point methods, next to `gtlu::chol`, whose
+  results do not change.  Partial reduction to the normal equations by
+  the number of entries of a column, orders of the host compared with
+  minimum degree, 1x1 and 2x2 pivots inside a panel, a local rule for the
+  pivots lost to roundoff, factor and solve on a thread pool with the
+  same bits for any number of threads, and kernels for the baseline, AVX2
+  and AVX-512 chosen at run time.  `NumericDD` is the factor and the
+  solve in double-double arithmetic on the same analysis, for the systems
+  whose factors grow so much that refinement stalls.
+
 ## [0.5.0] - 2026-12-28
 
 ### Changed

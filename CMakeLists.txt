@@ -83,6 +83,46 @@ target_sources(gtlu PRIVATE
   src/fgmres.cpp
   src/sigma_min.cpp
   src/complex_real2n.cpp)
+# quasi-definite L D L^T: one kernel source per instruction set, chosen at
+# run time; the wide ones get their flags here and hold no inline function
+# of a header (src/qd_kernels_impl.hpp)
+target_sources(gtlu PRIVATE
+  src/quasi_definite.cpp
+  src/quasi_definite_analyze.cpp
+  src/quasi_definite_dd.cpp
+  src/qd_kernels_portable.cpp
+  src/qd_kernels_avx2.cpp
+  src/qd_kernels_avx512.cpp
+  src/qd_dd_kernels_portable.cpp
+  src/qd_dd_kernels_avx2.cpp
+  src/qd_dd_kernels_avx512.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set(GTLU_QD_FLAGS -ffp-contract=fast)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    list(APPEND GTLU_QD_FLAGS -Wno-psabi)
+  endif()
+  set_property(SOURCE src/qd_kernels_portable.cpp src/qd_kernels_avx2.cpp
+    src/qd_kernels_avx512.cpp APPEND PROPERTY COMPILE_OPTIONS ${GTLU_QD_FLAGS})
+  set_property(SOURCE src/qd_kernels_portable.cpp src/qd_kernels_avx2.cpp
+    src/qd_kernels_avx512.cpp src/qd_dd_kernels_portable.cpp
+    src/qd_dd_kernels_avx2.cpp src/qd_dd_kernels_avx512.cpp
+    PROPERTY SKIP_UNITY_BUILD_INCLUSION ON)
+  # their error terms need every operation rounded as written
+  set(GTLU_DD_FLAGS -ffp-contract=off)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    list(APPEND GTLU_DD_FLAGS -Wno-psabi)
+  endif()
+  set_property(SOURCE src/qd_dd_kernels_portable.cpp src/qd_dd_kernels_avx2.cpp
+    src/qd_dd_kernels_avx512.cpp APPEND PROPERTY COMPILE_OPTIONS ${GTLU_DD_FLAGS})
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+    set_property(SOURCE src/qd_kernels_avx2.cpp src/qd_dd_kernels_avx2.cpp
+      APPEND PROPERTY
+      COMPILE_OPTIONS -mavx2 -mfma)
+    set_property(SOURCE src/qd_kernels_avx512.cpp
+      src/qd_dd_kernels_avx512.cpp APPEND PROPERTY
+      COMPILE_OPTIONS -mavx512f -mprefer-vector-width=512)
+  endif()
+endif()
 
 # The warning set of gtopt; PRIVATE: a consumer's flags are its own.
 set(GTLU_WARNING_FLAGS
@@ -204,6 +244,12 @@ if(GTLU_BUILD_TESTS)
       # once the allocator calls are inlined (a false positive here)
       "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
     add_test(NAME gtlu_band_alloc_test COMMAND gtlu_band_alloc_test)
+    # nor does the quasi-definite LDL^T
+    add_executable(gtlu_qd_alloc_test test/qd_alloc/test_qd_alloc.cpp)
+    target_link_libraries(gtlu_qd_alloc_test PRIVATE gtlu::gtlu)
+    target_compile_options(gtlu_qd_alloc_test PRIVATE ${GTLU_WARNING_FLAGS}
+      "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
+    add_test(NAME gtlu_qd_alloc_test COMMAND gtlu_qd_alloc_test)
     # a failed allocation, then the same call again: its own executable, it
     # replaces the global operator new
     add_executable(gtlu_alloc_failure_test test/alloc/test_alloc_failure.cpp)

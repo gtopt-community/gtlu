@@ -75,6 +75,10 @@ depend on any of them.  Up to 0.4.0 its name was gtopt-lu.
   quasi-definite and indefinite ones, on one triangle of the pattern,
   with an approximate minimum degree order, the elimination tree, the
   inertia and Bunch–Kaufman / rook 2x2 pivoting (see below).
+- **Newton systems of interior point methods**
+  (`<gtlu/quasi_definite.hpp>`, namespace `gtlu::qd`): a supernodal,
+  multithreaded L D L^T of [-H A^T; A D] with a partial reduction to the
+  normal equations and vector kernels chosen at run time (see below).
 - **many right-hand sides** (`<gtlu/multi_rhs.hpp>`, `gtlu::MultiSolver`):
   k dense right-hand sides in blocks of 4–32 columns, one traversal of
   L and U per block, results bitwise equal to k `Numeric::solve` calls;
@@ -359,6 +363,47 @@ Grimes and Lewis 1998) with delayed pivots (Duff and Reid 1983).  Scalar
 kernels, no supernodes and no BLAS yet: the static path does about half
 the flops and memory of the LU on the same order; the pivoting path is
 left-looking on a dynamic pattern.
+
+### Newton systems, many of one pattern (`gtlu::qd`)
+
+`gtlu::chol` is scalar.  An interior point method that factors the same
+pattern at every iteration, with a diagonal that spans more and more
+orders of magnitude, has a second route:
+
+```cpp
+#include <gtlu/quasi_definite.hpp>
+
+// lower triangle of [-H A^T; A D], n1 rows in the first block, every
+// diagonal entry present
+auto sym = gtlu::qd::analyze(lower, n1, {.max_threads = 4});
+gtlu::qd::Numeric f(*sym);
+f.factor(values, reg);  // of K + diag(-reg, +reg); reg may be empty
+f.solve(x);             // in place, no refinement
+f.stats();              // inertia, 2x2 pivots, replaced pivots
+```
+
+- Columns of the first block with at most `reduction` entries in A are
+  eliminated before the analysis (0: K itself; large: the normal
+  equations; default 4).  Fewer rows and wider
+  supernodes, without the fill of the dense columns.
+- `orderings` takes the nested dissection of the host, compared with
+  minimum degree by predicted work.  No decision reads a clock.
+- 1x1 and 2x2 pivots inside a panel, the most reliable diagonal first.  A
+  pivot lost to roundoff is replaced and counted, one of the wrong sign is
+  kept: `stats()` has the inertia as found, and other than (n - n1, n1) it
+  tells of a factor that lost its accuracy.  The solution needs refinement
+  or `gtlu::fgmres` on the residual of K.
+- Late in an interior point method the diagonal of H is tiny for the basic
+  columns, the factors grow by many orders of magnitude and refinement may
+  stall.  `gtlu::qd::NumericDD` has the interface of `Numeric` and works in
+  double-double on the same analysis: a second factor, without another
+  order, whose solution is accurate where that of `Numeric` has no digit.
+  The factor takes about 1.5 times the cycles on small fronts and up to 9
+  times on large ones, a solve 3 times.
+- The factors and the solutions are the same bits for any number of
+  threads.  They differ in the last bits between two kernels
+  (`Options::simd`).
+- The kernels use the vector extension of GCC and Clang.
 
 `gtlu_chol_bench` (`-DGTLU_BUILD_BENCH=ON`) runs a suite index
 (`bench/suites/chol_index.json`: `"kind": "spd" | "sym_indefinite"`,
