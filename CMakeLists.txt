@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
   gtlu
-  VERSION 0.5.0
+  VERSION 0.6.0
   DESCRIPTION "Generation and Transmission LU: sparse LU factorisation for power system models and beyond"
   HOMEPAGE_URL "https://github.com/gtopt-community/gtlu"
   LANGUAGES CXX)

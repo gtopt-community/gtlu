@@ -238,7 +238,7 @@ public:
   NumericDD(NumericDD&&) noexcept;
   NumericDD& operator=(NumericDD&&) noexcept;
 
-  /// As the members of `Numeric`.  `solve` runs on the calling thread.
+  /// As the members of `Numeric`.
   void set_executor(std::shared_ptr<Executor> executor);
   [[nodiscard]] Expected<void> factor(std::span<const double> values,
                                       std::span<const double> reg);

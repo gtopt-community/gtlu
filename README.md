@@ -155,7 +155,7 @@ cmake --install build --prefix ~/opt/gtlu
 ## Use
 
 ```cmake
-find_package(gtlu REQUIRED)       # or CPMAddPackage / add_subdirectory
+find_package(gtlu 0.6 REQUIRED)   # or CPMAddPackage / add_subdirectory
 target_link_libraries(app PRIVATE gtlu::gtlu)
 ```
 
@@ -404,6 +404,14 @@ f.stats();              // inertia, 2x2 pivots, replaced pivots
   threads.  They differ in the last bits between two kernels
   (`Options::simd`).
 - The kernels use the vector extension of GCC and Clang.
+- Written from the papers cited in the header, with no code of another
+  solver.
+
+It is not faster everywhere.  As a backend of HiPO, the interior point
+solver of HiGHS, it needs 28 % fewer cycles with 4 threads on 79 LPs, but 13
+to 15 % more with 1 thread on one-day unit commitment LPs, and it shows no
+clear gain on week-long ones.  How this was measured, and how to use it in an
+interior point method: [docs/quasi-definite.md](docs/quasi-definite.md).
 
 `gtlu_chol_bench` (`-DGTLU_BUILD_BENCH=ON`) runs a suite index
 (`bench/suites/chol_index.json`: `"kind": "spd" | "sym_indefinite"`,

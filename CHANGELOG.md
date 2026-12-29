@@ -5,6 +5,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+`find_package(gtlu 0.5)` does not accept this version: ask for 0.6.  No
+result of the other factorisations changes.
+
 ### Added
 
 - `gtlu::qd` (`<gtlu/quasi_definite.hpp>`): a supernodal L D L^T for the
@@ -17,6 +22,10 @@ follows [Semantic Versioning](https://semver.org/).
   and AVX-512 chosen at run time.  `NumericDD` is the factor and the
   solve in double-double arithmetic on the same analysis, for the systems
   whose factors grow so much that refinement stalls.
+- `docs/quasi-definite.md`: how an interior point method uses it, and what
+  it gives as a backend of HiPO in a fork of HiGHS 1.16.1.  It helps small
+  and medium LPs with 4 threads.  One-day unit commitment LPs with 1 thread
+  need 13 to 15 % more cycles, and week-long ones show no clear gain.
 
 ## [0.5.0] - 2026-12-28
 
